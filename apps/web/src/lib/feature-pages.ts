@@ -294,8 +294,8 @@ export const FEATURE_PAGES: FeaturePage[] = [
         ],
       },
       {
-        heading: 'Three ATS-safe templates',
-        body: ['Classic, Compact and Modern keep real text that hiring software can read, and fit your content to one or two pages.'],
+        heading: 'ATS-safe templates',
+        body: ["Classic, Compact, Modern, and Jake's Tech keep real selectable text that hiring software can read, with zero tables or columns, and fit your content to one or two pages."],
       },
     ],
     steps: {

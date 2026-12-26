@@ -11,6 +11,7 @@ import type {
   ResumeDto,
   TailorQuotaDto,
 } from '@applypilot/shared-types';
+import { CHROME_WEB_STORE_URL } from '@applypilot/config';
 import { Badge, Button, Card } from '@/components/ui';
 import { apiFetch } from '@/lib/api';
 import { pingExtension, startExtensionBatchApply } from '@/lib/extension-bridge';
@@ -111,7 +112,7 @@ export function QueueResumeModal({ open, jobs, onClose, onSuccess }: QueueResume
           startedBrowser = true;
           msg = `Added ${enqueued.addedCount} job${enqueued.addedCount === 1 ? '' : 's'} & started browser autofill! Keep Chrome open while tabs fill.`;
         } else {
-          msg = `Added ${enqueued.addedCount} job(s) to Queue. Chrome extension was not detected on this page — reload chrome://extensions & start from Dashboard / Auto-Apply Queue.`;
+          msg = `Added ${enqueued.addedCount} job(s) to Queue. Install the JobSpirit Chrome Extension (${CHROME_WEB_STORE_URL}) or reload & refresh to start autofill from Dashboard / Auto-Apply Queue.`;
         }
       }
 

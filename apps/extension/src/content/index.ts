@@ -178,6 +178,26 @@ window.__applypilotMessageHandler = async (message, sendResponse) => {
         }
       };
 
+      const resolveOptionsBatch = async (
+        items: Array<{ id: string; label: string; desiredValue: string; options: string[] }>,
+      ): Promise<Array<string | null>> => {
+        if (items.length === 0) return [];
+        try {
+          const resp = (await chrome.runtime.sendMessage({
+            type: 'AI_SELECT_OPTIONS_BATCH',
+            profileId: message.profile.id,
+            resumeId: message.resume?.id,
+            items,
+          })) as { selectedOptions?: Array<string | null> };
+          if (Array.isArray(resp?.selectedOptions) && resp.selectedOptions.length === items.length) {
+            return resp.selectedOptions;
+          }
+          return items.map(() => null);
+        } catch {
+          return items.map(() => null);
+        }
+      };
+
       const fillResult = await adapter.fillApplication(
         message.profile,
         message.resume,
@@ -185,6 +205,7 @@ window.__applypilotMessageHandler = async (message, sendResponse) => {
         document,
         message.savedOnly ? undefined : resolveOption,
         { coverLetter: message.coverLetter ?? null },
+        message.savedOnly ? undefined : resolveOptionsBatch,
       );
       safeRespond({ fillResult });
       return;

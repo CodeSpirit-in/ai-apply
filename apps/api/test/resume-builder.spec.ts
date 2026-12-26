@@ -4,7 +4,7 @@ import { MockAIProvider, buildResumeExtractPrompt, normalizeParsedResume } from 
 import { writeCoverLetter } from '../src/ai/quality/cover-letter-engine';
 import { buildFactBank } from '../src/ai/quality/fact-bank';
 import { compactJd, jdRequirements, jobKeywords } from '../src/ai/quality/jd-brief';
-import { scoreAts } from '../src/resumes/ats-score';
+import { normalizeAtsDate, polishBullet, scoreAts } from '../src/resumes/ats-score';
 import { buildResumeChecklist, buildSuggestionPrompt, validateSuggestions } from '../src/resumes/resume-advisor';
 import { ResumeParserService, mergeAiResume } from '../src/resumes/resume-parser.service';
 import { fitResume, pdfPageCount, renderResumeDocx, renderResumePdf, toLatin } from '../src/resumes/resume-render';
@@ -526,5 +526,62 @@ describe('PDF layout', () => {
   it('keeps right-aligned dates on their line, with a space', async () => {
     const text = await new ResumeParserService().extractText(renderResumePdf(senior), 'pdf');
     expect(text).toMatch(/Senior Engineer, Company A\s+2022 - 2023/);
+  });
+
+  it('produces deep ATS compatibility diagnostics, keyword placement, weak bullets, and prioritized fixes', () => {
+    const risky = {
+      fullName: 'Test Candidate',
+      email: 'bad-email',
+      phone: '123',
+      skills: ['Node.js', 'Docker', 'PostgreSQL', 'TypeScript', 'Redis', 'AWS'],
+      experiences: [
+        {
+          company: 'Acme',
+          designation: 'Developer',
+          startDate: '06/2021',
+          endDate: 'Dec 2022',
+          description: 'Responsible for working on our API endpoints\nI helped with database migrations in my team',
+        },
+        {
+          company: 'Beta',
+          designation: 'Engineer',
+          startDate: 'Jan 2023',
+          endDate: 'Present',
+          description: 'Built Node.js APIs serving 50,000 users with 99.9% uptime',
+        },
+      ],
+      educations: [{ institution: 'AKTU', degree: 'B.Tech', fieldOfStudy: 'CS', startDate: '2017', endDate: '2021' }],
+      projects: [],
+    };
+    const rawTwoCol = [
+      'My Journey',
+      ...Array.from({ length: 8 }, () => 'Left Col       Right Col'),
+    ].join('\n');
+    const report = scoreAts(
+      risky,
+      'Requirements: Must have Node.js, Docker, PostgreSQL, Kubernetes, Terraform for Backend Engineer role.',
+      'Backend Engineer',
+      rawTwoCol,
+    );
+    expect(['ATS_READY', 'NEEDS_FIXES', 'AT_RISK']).toContain(report.verdict);
+    expect(['A', 'B', 'C', 'D']).toContain(report.grade);
+    expect(report.parsedExperienceYears).toBeGreaterThan(2);
+    expect(report.checks.find((c) => c.id === 'contact')?.status).toBe('fail');
+    expect(report.checks.find((c) => c.id === 'parse-columns')?.status).toBe('warn');
+    expect(report.checks.find((c) => c.id === 'std-headings')?.status).toBe('warn');
+    expect(report.checks.find((c) => c.id === 'dates')?.status).toBe('warn');
+    expect(report.keywordPlacement.inExperienceOrProjects).toEqual(expect.arrayContaining(['Node.js']));
+    expect(report.keywordPlacement.skillsOnly).toEqual(expect.arrayContaining(['Docker']));
+    expect(report.weakBullets.length).toBeGreaterThanOrEqual(2);
+    expect(report.fixes.length).toBeGreaterThan(0);
+    for (let i = 1; i < report.fixes.length; i += 1) {
+      expect(report.fixes[i - 1].impactPts).toBeGreaterThanOrEqual(report.fixes[i].impactPts);
+    }
+    expect(report.parsedPreview).toContain('Test Candidate');
+    expect(polishBullet('Responsible for building Node.js APIs for our team')).toBe('Built Node.js APIs for the team');
+    expect(polishBullet('I helped with migrating PostgreSQL schemas')).toBe('Migrated PostgreSQL schemas');
+    expect(normalizeAtsDate('06/2021')).toBe('Jun 2021');
+    expect(normalizeAtsDate('2023-01')).toBe('Jan 2023');
+    expect(normalizeAtsDate('Present')).toBe('Present');
   });
 });

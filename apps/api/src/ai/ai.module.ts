@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Injectable, Module, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
@@ -28,7 +29,9 @@ import {
 import { type CaptchaSolveInput, type CaptchaSolveResult, solveCaptchaWithGemini } from './captcha-solver';
 import { type AnswerContext, answerQuestion, classifyQuestion, isLongType, resolveField, validateOption } from './quality/answer-engine';
 import { findSimilar, normalizeQuestion } from './quality/answer-bank';
-import { buildFactBank } from './quality/fact-bank';
+import { buildFactBank, rankFacts, renderFacts, renderIdentity } from './quality/fact-bank';
+import { dropPrivateLines, digestContext } from './quality/outreach-context';
+import { parseJsonLoose } from './quality/pipeline';
 import { type FormFillContext, mapFormFields } from './quality/form-fill';
 
 const profileUrls = (profile: CandidateProfileDto): string[] =>
@@ -493,6 +496,47 @@ export class AIService {
     return { ...data, provider, model };
   }
 
+  private readonly optionCache = new Map<string, { at: number; value: string | null }>();
+
+  private optionCacheKey(userId: string, profileId: string | undefined, resumeId: string | undefined, label: string, desired: string, options: string[]): string {
+    return createHash('sha256')
+      .update([userId, profileId ?? '', resumeId ?? '', label.toLowerCase(), desired.toLowerCase(), options.join('\u0001')].join('\u0000'))
+      .digest('hex');
+  }
+
+  private readOptionCache(key: string): string | null | undefined {
+    const hit = this.optionCache.get(key);
+    if (!hit) return undefined;
+    if (Date.now() - hit.at > 15 * 60_000) {
+      this.optionCache.delete(key);
+      return undefined;
+    }
+    return hit.value;
+  }
+
+  private writeOptionCache(key: string, value: string | null): void {
+    if (this.optionCache.size >= 400) {
+      const oldest = this.optionCache.keys().next().value;
+      if (oldest) this.optionCache.delete(oldest);
+    }
+    this.optionCache.set(key, { at: Date.now(), value });
+  }
+
+  private async pickResumeForOptions(userId: string, resumeId?: string, jobId?: string) {
+    if (!this.prisma.resume?.findFirst) return null;
+    const select = { id: true, parsedText: true, parsedData: true } as const;
+    if (resumeId) {
+      return this.prisma.resume.findFirst({ where: { id: resumeId, userId }, select });
+    }
+    const [tailored, standard] = await Promise.all([
+      jobId
+        ? this.prisma.resume.findFirst({ where: { userId, jobId, kind: 'TAILORED' }, orderBy: { createdAt: 'desc' }, select })
+        : null,
+      this.prisma.resume.findFirst({ where: { userId, isDefault: true }, select }),
+    ]);
+    return tailored ?? standard;
+  }
+
   async selectOption(
     userId: string,
     input: {
@@ -514,37 +558,27 @@ export class AIService {
     const direct = desired ? validateOption(desired, clean) : null;
     if (direct) return { selectedOption: asOnPage(direct), provider: 'rules', model: 'rules' };
 
-    const pickResume = async () => {
-      if (!this.prisma.resume?.findFirst) return null;
-      const select = { parsedText: true } as const;
-      if (input.resumeId) {
-        return this.prisma.resume.findFirst({ where: { id: input.resumeId, userId }, select });
-      }
-      const [tailored, standard] = await Promise.all([
-        input.jobId
-          ? this.prisma.resume.findFirst({ where: { userId, jobId: input.jobId, kind: 'TAILORED' }, orderBy: { createdAt: 'desc' }, select })
-          : null,
-        this.prisma.resume.findFirst({ where: { userId, isDefault: true }, select }),
-      ]);
-      return tailored ?? standard;
-    };
-
     const [provider, profile, resume] = await Promise.all([
       this.getProviderForUser(userId),
       input.profileId ? (this.profilesService.getById(userId, input.profileId) as unknown as Promise<CandidateProfileDto>) : undefined,
-      input.profileId || input.resumeId ? pickResume() : null,
+      input.profileId || input.resumeId ? this.pickResumeForOptions(userId, input.resumeId, input.jobId) : null,
     ]);
     const resumeText = resume?.parsedText ?? null;
+    const resumeData = resume?.parsedData ?? null;
     const known = profile ? resolveField({ label, fieldType: 'select', options: clean }, profile) : null;
     if (known?.answer) return { selectedOption: asOnPage(known.answer), provider: 'rules', model: 'rules' };
     // Consent, demographics and facts we do not have are the user's to answer, whatever a model would pick.
     if (
       known &&
       !known.needsAi &&
-      (known.type === 'consent' || known.type === 'eeo' || known.type === 'yes_no' || (!desired && !resumeText))
+      (known.type === 'consent' || known.type === 'eeo' || known.type === 'yes_no' || (!desired && !resumeText && !resumeData))
     ) {
       return { selectedOption: null, provider: 'rules', model: 'rules' };
     }
+
+    const cacheKey = this.optionCacheKey(userId, input.profileId, input.resumeId ?? (resume as { id?: string } | null)?.id, label, desired || known?.known || '', clean);
+    const cached = this.readOptionCache(cacheKey);
+    if (cached !== undefined) return { selectedOption: asOnPage(cached), provider: 'cache', model: 'cache' };
 
     const result = await provider.selectBestOption({
       label,
@@ -552,8 +586,145 @@ export class AIService {
       options: clean,
       profile,
       resumeText,
+      resumeData,
     });
+    this.writeOptionCache(cacheKey, result.data.selectedOption ?? null);
     return { selectedOption: asOnPage(result.data.selectedOption), provider: result.provider, model: result.model };
+  }
+
+  /**
+   * Batched option matcher: resolves up to 40 unmatched dropdown/radio fields in ONE API + LLM call,
+   * using both structured `resume.parsedData` and sanitized `resume.parsedText`, with strict EEO/consent guards.
+   */
+  async selectOptionsBatch(
+    userId: string,
+    input: {
+      profileId?: string;
+      resumeId?: string;
+      jobId?: string;
+      items: Array<{ id: string; label: string; desiredValue: string; options: string[] }>;
+    },
+  ) {
+    const items = (input.items ?? []).slice(0, 40);
+    const results: Array<string | null> = items.map(() => null);
+    if (items.length === 0) {
+      return { selectedOptions: results, provider: 'rules', model: 'rules', cachedCount: 0 };
+    }
+
+    const [provider, profile, resume] = await Promise.all([
+      this.getProviderForUser(userId),
+      input.profileId ? (this.profilesService.getById(userId, input.profileId) as unknown as Promise<CandidateProfileDto>) : undefined,
+      input.profileId || input.resumeId ? this.pickResumeForOptions(userId, input.resumeId, input.jobId) : null,
+    ]);
+    const resumeText = resume?.parsedText ?? null;
+    const resumeData = resume?.parsedData ?? null;
+    const resumeCacheId = input.resumeId ?? (resume as { id?: string } | null)?.id;
+
+    interface PendingOption {
+      index: number;
+      id: string;
+      label: string;
+      desired: string;
+      clean: string[];
+      options: string[];
+      cacheKey: string;
+    }
+    const pending: PendingOption[] = [];
+    let cachedCount = 0;
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const options = (item.options ?? []).slice(0, 250);
+      const clean = options.map((o) => sanitizeUntrusted(o, 200).text);
+      const label = sanitizeUntrusted(item.label, 200).text;
+      const desired = sanitizeUntrusted(item.desiredValue, 200).text;
+      const asOnPage = (val: string | null | undefined) => (val ? (options[clean.indexOf(val)] ?? null) : null);
+
+      const direct = desired ? validateOption(desired, clean) : null;
+      if (direct) {
+        results[i] = asOnPage(direct);
+        continue;
+      }
+
+      const known = profile ? resolveField({ label, fieldType: 'select', options: clean }, profile) : null;
+      if (known?.answer) {
+        results[i] = asOnPage(known.answer);
+        continue;
+      }
+      if (
+        known &&
+        !known.needsAi &&
+        (known.type === 'consent' || known.type === 'eeo' || known.type === 'yes_no' || (!desired && !resumeText && !resumeData))
+      ) {
+        results[i] = null;
+        continue;
+      }
+
+      const effDesired = desired || known?.known || '';
+      const cacheKey = this.optionCacheKey(userId, input.profileId, resumeCacheId, label, effDesired, clean);
+      const cached = this.readOptionCache(cacheKey);
+      if (cached !== undefined) {
+        results[i] = asOnPage(cached);
+        cachedCount += 1;
+        continue;
+      }
+
+      pending.push({ index: i, id: item.id, label, desired: effDesired, clean, options, cacheKey });
+    }
+
+    if (pending.length === 0) {
+      return { selectedOptions: results, provider: cachedCount > 0 ? 'cache' : 'rules', model: cachedCount > 0 ? 'cache' : 'rules', cachedCount };
+    }
+
+    if (provider.isConfigured() && provider.providerName !== 'mock') {
+      try {
+        const bank = buildFactBank({ profile, resumeData: (resumeData ?? null) as never, resumeText });
+        const target = pending.map((p) => p.label).join(' ');
+        const excerpt = resumeText ? digestContext(dropPrivateLines(resumeText), 2000, target) : '';
+        const out = await provider.generateJson({
+          system: 'You match a candidate\'s true value (from profile/resume facts) to the closest option of each dropdown. Never pick an option that would be untrue.',
+          prompt: [
+            'Return ONLY JSON: {"selections": {"<id>": string|null}}. Copy each chosen option EXACTLY from its list, or null if nothing fits truthfully.',
+            'Use desiredValue first; if empty or unmatched, use CANDIDATE/FACTS/RESUME TEXT. Pick "Other"/"Not Listed" only when no related option exists.',
+            `Items: ${JSON.stringify(pending.map((p) => ({ id: p.id, label: p.label, desiredValue: p.desired, options: p.clean.slice(0, 80) })))}`,
+            profile ? `CANDIDATE:\n${renderIdentity(bank, profile)}` : '',
+            bank.facts.length ? `FACTS:\n${renderFacts(rankFacts(bank, target, { limit: 12 }))}` : '',
+            excerpt ? `RESUME TEXT (verified):\n${excerpt}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          maxTokens: Math.min(2000, 120 + pending.length * 60),
+          temperature: 0,
+          timeoutMs: 18000,
+        });
+        const parsed = parseJsonLoose<{ selections?: Record<string, unknown> }>(out.data);
+        const selections = parsed?.selections ?? {};
+        for (const p of pending) {
+          const raw = selections[p.id];
+          const picked = typeof raw === 'string' ? (p.clean.find((o) => o.trim() === raw.trim()) ?? null) : null;
+          this.writeOptionCache(p.cacheKey, picked);
+          results[p.index] = picked ? (p.options[p.clean.indexOf(picked)] ?? null) : null;
+        }
+        return { selectedOptions: results, provider: out.provider, model: out.model, cachedCount };
+      } catch {
+        // Fall back to deterministic local rules below so dropdowns never fail hard.
+      }
+    }
+
+    const fallback = new MockAIProvider();
+    for (const p of pending) {
+      const r = await fallback.selectBestOption({
+        label: p.label,
+        desiredValue: p.desired,
+        options: p.clean,
+        profile,
+        resumeText,
+        resumeData,
+      });
+      this.writeOptionCache(p.cacheKey, r.data.selectedOption ?? null);
+      results[p.index] = r.data.selectedOption ? (p.options[p.clean.indexOf(r.data.selectedOption)] ?? null) : null;
+    }
+    return { selectedOptions: results, provider: 'rules', model: 'rules', cachedCount };
   }
 
   async solveCaptcha(userId: string, input: CaptchaSolveInput): Promise<CaptchaSolveResult> {
@@ -690,6 +861,21 @@ const selectOptionSchema = z.object({
   desiredValue: z.string().max(400).default(''),
   options: z.array(clipped(300)).transform((v) => v.slice(0, 300)),
 });
+const selectOptionsBatchSchema = z.object({
+  profileId: uuid.optional(),
+  resumeId: uuid.optional(),
+  jobId: uuid.optional(),
+  items: z
+    .array(
+      z.object({
+        id: z.string().max(200),
+        label: z.string().max(400),
+        desiredValue: z.string().max(400).default(''),
+        options: z.array(clipped(300)).transform((v) => v.slice(0, 300)),
+      }),
+    )
+    .max(40),
+});
 // ~1MB of base64 is plenty for a captcha crop; anything bigger is not a captcha.
 export const solveCaptchaSchema = z.object({
   imageBase64: z
@@ -819,6 +1005,20 @@ export class AIController {
     },
   ) {
     return this.aiService.selectOption(user.userId, body);
+  }
+
+  @Post('select-options')
+  selectOptionsBatch(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body(new ZodValidationPipe(selectOptionsBatchSchema))
+    body: {
+      profileId?: string;
+      resumeId?: string;
+      jobId?: string;
+      items: Array<{ id: string; label: string; desiredValue: string; options: string[] }>;
+    },
+  ) {
+    return this.aiService.selectOptionsBatch(user.userId, body);
   }
 
   @Post('solve-captcha')

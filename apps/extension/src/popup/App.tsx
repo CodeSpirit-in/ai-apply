@@ -40,6 +40,7 @@ import {
   withTimeout,
 } from '../lib/wait';
 import { linkedInCall, linkedInTabId } from './linkedin-bridge';
+import { withNativeDialogGuard } from '../lib/dialog-guard';
 import { tryUploadGoogleFormFiles } from '../lib/google-forms-upload';
 import { OutreachScreen, type ChatInfo, type ComposeOutcome } from './OutreachScreen';
 
@@ -144,6 +145,61 @@ export function App() {
   const [downloadingDoc, setDownloadingDoc] = useState<'resume' | 'cover' | null>(null);
   const [autoSubmitEnabled, setAutoSubmitEnabled] = useState(false);
   const [autoSubmitNeedsReview, setAutoSubmitNeedsReview] = useState(true);
+  const [openReviewKey, setOpenReviewKey] = useState<string | null>(null);
+  const [reviewDrafts, setReviewDrafts] = useState<Record<string, string>>({});
+  const [savingReviewKey, setSavingReviewKey] = useState<string | null>(null);
+  const [savedReviewKeys, setSavedReviewKeys] = useState<Record<string, boolean>>({});
+  const [copiedDebug, setCopiedDebug] = useState(false);
+
+  const copyDebugSummary = async () => {
+    if (!fillResult) return;
+    // Strictly PII-free: platform, counts, field labels, statuses, reasons, and warnings only (no filled values).
+    const payload = {
+      extensionVersion: chrome.runtime?.getManifest?.().version ?? 'unknown',
+      platform: fillResult.platform,
+      filledCount: fillResult.filledCount,
+      totalFields: fillResult.totalFields,
+      missingFields: fillResult.missingFields,
+      warnings: fillResult.warnings,
+      fields: fillResult.details.map((d) => ({
+        label: d.label,
+        status: d.status,
+        hasValue: Boolean(d.value),
+        reason: d.reason ?? null,
+      })),
+    };
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      setCopiedDebug(true);
+      setTimeout(() => setCopiedDebug(false), 2000);
+    } catch {
+      setError('Could not copy debug report to clipboard.');
+    }
+  };
+
+  const saveAnswerForField = async (rowKey: string, fieldId: string, label: string) => {
+    const val = (reviewDrafts[rowKey] ?? '').trim();
+    if (!val || label.trim().length < 2) return;
+    setSavingReviewKey(rowKey);
+    try {
+      await extensionApi('/ai/answer-bank', {
+        method: 'POST',
+        body: JSON.stringify({
+          question: label.trim().slice(0, 2000),
+          answer: val.slice(0, 6000),
+          companyName: inspected?.jobDetails?.companyName || undefined,
+          jobTitle: inspected?.jobDetails?.title || undefined,
+        }),
+      });
+      setAnswers((prev) => ({ ...prev, [fieldId]: val, [label]: val }));
+      setSavedReviewKeys((prev) => ({ ...prev, [rowKey]: true }));
+      setOpenReviewKey(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save answer to Answer Bank');
+    } finally {
+      setSavingReviewKey(null);
+    }
+  };
 
   useEffect(() => {
     chrome.storage?.local?.get(['jobspirit:autoSubmit', 'jobspirit:autoSubmitNeedsReview'], (res) => {
@@ -1058,15 +1114,21 @@ export function App() {
           signal,
           // Saved details go in at once, while the AI works on the rest. The full pass below keeps what is filled.
           async (_screen) => {
-            const res = await sendTabMessage<{ fillResult?: FillResult }>(tabId, {
-              type: 'AUTOFILL_PAGE',
-              profile,
-              resume: await readyWithin(resumePayloadPromise, 150),
-              coverLetter: await readyWithin(coverLetterPromise, 150),
-              // Answers the person already reviewed belong to the first screen and win over saved data.
-              answers: step === 1 ? answers : {},
-              savedOnly: true,
-            }).catch(() => null);
+            const [resInit, clInit] = await Promise.all([
+              readyWithin(resumePayloadPromise, 150),
+              readyWithin(coverLetterPromise, 150),
+            ]);
+            const { result: res } = await withNativeDialogGuard(tabId, () =>
+              sendTabMessage<{ fillResult?: FillResult }>(tabId, {
+                type: 'AUTOFILL_PAGE',
+                profile,
+                resume: resInit,
+                coverLetter: clInit,
+                // Answers the person already reviewed belong to the first screen and win over saved data.
+                answers: step === 1 ? answers : {},
+                savedOnly: true,
+              }),
+            ).catch(() => ({ result: null }));
             if (!combinedFill) filledSoFar = res?.fillResult?.filledCount ?? 0;
           },
         );
@@ -1092,20 +1154,93 @@ export function App() {
 
         if (schema.fields.length > 0) {
           setStatusLog(`Step ${step}: filling fields, radios, dropdowns & resume...`);
-          const res = await sendTabMessage<{ fillResult?: FillResult; error?: string }>(tab.id, {
-            type: 'AUTOFILL_PAGE',
-            profile,
-            resume: await resumePayloadPromise,
-            coverLetter: await coverLetterPromise,
-            answers: rollingAnswers,
-          });
+          const [resolvedResume, resolvedCoverLetter] = await Promise.all([
+            resumePayloadPromise,
+            coverLetterPromise,
+          ]);
+          const { result: res, dialogs: handledDialogs } = await withNativeDialogGuard(tab.id, () =>
+            sendTabMessage<{ fillResult?: FillResult; error?: string }>(tab.id!, {
+              type: 'AUTOFILL_PAGE',
+              profile,
+              resume: resolvedResume,
+              coverLetter: resolvedCoverLetter,
+              answers: rollingAnswers,
+            }),
+          );
           signal.throwIfAborted();
           if (res.error) throw new Error(res.error);
           if (res.fillResult) {
             let stepFill = res.fillResult;
+            if (handledDialogs.length > 0) {
+              stepFill = {
+                ...stepFill,
+                warnings: [
+                  ...stepFill.warnings,
+                  ...handledDialogs.map((d) => `Auto-dismissed browser ${d.kind}: "${d.message}"`),
+                ],
+              };
+            }
+            // If uploading the resume or clicking OK on its popup revealed new fields that were not in the initial
+            // AI mapping, do one quick follow-up AI + fill pass for only those newly uncovered fields.
+            const hasNewlyRevealed =
+              !aiError &&
+              stepFill.totalFields > schema.fields.length &&
+              stepFill.details.some((d) => d.status === 'MISSING_DATA');
+            if (hasNewlyRevealed) {
+              setStatusLog(`Step ${step}: mapping newly revealed fields after upload...`);
+              const followInspect = await sendTabMessage<InspectResponse>(tab.id, {
+                type: 'INSPECT_PAGE',
+                inspectOptions: true,
+                prepare: false,
+              }).catch(() => null);
+              const knownIds = new Set(schema.fields.map((f) => f.id));
+              const newTargetFields = (followInspect?.formSchema?.fields ?? []).filter(
+                (f) =>
+                  !knownIds.has(f.id) &&
+                  f.type !== 'file' &&
+                  f.label &&
+                  f.label.trim().length >= 2 &&
+                  !/captcha/i.test(`${f.label} ${f.name || ''} ${f.id || ''}`),
+              );
+              if (newTargetFields.length > 0) {
+                const followAi = await extensionApi<{ mappedValues: Record<string, string> }>('/ai/fill-form', {
+                  method: 'POST',
+                  signal,
+                  body: JSON.stringify({
+                    profileId: selectedProfileId,
+                    resumeId: selectedResume?.id || undefined,
+                    jobId: savedJob?.id,
+                    fields: newTargetFields,
+                    screenText: followInspect?.formSchema?.screenText,
+                    jobTitle: followInspect?.jobDetails?.title || inspected?.jobDetails?.title,
+                    companyName: followInspect?.jobDetails?.companyName || inspected?.jobDetails?.companyName,
+                    jobDescription: followInspect?.jobDetails?.description || inspected?.jobDetails?.description,
+                  }),
+                }).catch(() => null);
+                if (followAi?.mappedValues && Object.keys(followAi.mappedValues).length > 0) {
+                  Object.assign(rollingAnswers, followAi.mappedValues);
+                  setAnswers({ ...rollingAnswers });
+                  const { result: followFillRes } = await withNativeDialogGuard(tab.id, () =>
+                    sendTabMessage<{ fillResult?: FillResult; error?: string }>(tab.id!, {
+                      type: 'AUTOFILL_PAGE',
+                      profile,
+                      resume: resolvedResume,
+                      coverLetter: resolvedCoverLetter,
+                      answers: rollingAnswers,
+                    }),
+                  );
+                  if (followFillRes?.fillResult) {
+                    stepFill = {
+                      ...followFillRes.fillResult,
+                      warnings: Array.from(new Set([...stepFill.warnings, ...followFillRes.fillResult.warnings])),
+                    };
+                  }
+                }
+              }
+            }
             if (stepFill.platform === 'GOOGLE_FORMS') {
-              const resPayload = await resumePayloadPromise;
-              const clPayload = await coverLetterPromise;
+              const resPayload = resolvedResume;
+              const clPayload = resolvedCoverLetter;
               stepFill = await tryUploadGoogleFormFiles(tab.id, stepFill, {
                 resume: resPayload?.fileBase64
                   ? { fileName: resPayload.fileName, fileType: resPayload.fileType, fileBase64: resPayload.fileBase64 }
@@ -1438,15 +1573,26 @@ export function App() {
         chrome.tabs.query({ active: true, currentWindow: true }),
       ]);
       if (!tab?.id) throw new Error('No active tab');
-      const res = await sendTabMessage<{ fillResult?: FillResult; error?: string }>(tab.id, {
-        type: 'AUTOFILL_PAGE',
-        profile,
-        resume: resumePayload,
-        coverLetter: coverLetterPayload,
-        answers,
-      });
+      const { result: res, dialogs: handledDialogs } = await withNativeDialogGuard(tab.id, () =>
+        sendTabMessage<{ fillResult?: FillResult; error?: string }>(tab.id!, {
+          type: 'AUTOFILL_PAGE',
+          profile,
+          resume: resumePayload,
+          coverLetter: coverLetterPayload,
+          answers,
+        }),
+      );
       if (res.error) throw new Error(res.error);
       let finalFill = res.fillResult ?? null;
+      if (finalFill && handledDialogs.length > 0) {
+        finalFill = {
+          ...finalFill,
+          warnings: [
+            ...finalFill.warnings,
+            ...handledDialogs.map((d) => `Auto-dismissed browser ${d.kind}: "${d.message}"`),
+          ],
+        };
+      }
       if (finalFill && finalFill.platform === 'GOOGLE_FORMS') {
         finalFill = await tryUploadGoogleFormFiles(tab.id, finalFill, {
           resume: resumePayload?.fileBase64
@@ -2847,19 +2993,82 @@ export function App() {
             </p>
             {Boolean(fillResult?.details?.length) && (
               <div className="review-list">
-                {fillResult?.details.map((d, idx) => (
-                  <div key={`${d.fieldId}-${idx}`} className="review-row">
-                    <span className="lbl">
-                      <span className={d.status === 'FILLED' ? 'ico-ok' : 'ico-warn'}>
-                        <Icon name={d.status === 'FILLED' ? 'check-circle' : 'alert'} size={14} />
-                      </span>
-                      <span title={d.label}>{d.label}</span>
-                    </span>
-                    <span className="val" title={d.value ? String(d.value) : d.status}>
-                      {d.value ? String(d.value) : d.status}
-                    </span>
-                  </div>
-                ))}
+                {fillResult?.details.map((d, idx) => {
+                  const rowKey = `${d.fieldId}-${idx}`;
+                  const isFileNote = /resume|cover letter|drive picker|add file|attach manually|additional document|upload/i.test(
+                    `${d.label} ${d.reason || ''}`,
+                  );
+                  const canSaveAnswer =
+                    !isFileNote &&
+                    (d.status === 'MISSING_DATA' || (d.status === 'NEEDS_REVIEW' && !d.value));
+                  const isOpen = openReviewKey === rowKey;
+                  const isSaved = Boolean(savedReviewKeys[rowKey]);
+                  return (
+                    <div key={rowKey} className="review-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 4 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <span className="lbl" style={{ minWidth: 0 }}>
+                          <span className={d.status === 'FILLED' || isSaved ? 'ico-ok' : 'ico-warn'}>
+                            <Icon name={d.status === 'FILLED' || isSaved ? 'check-circle' : 'alert'} size={14} />
+                          </span>
+                          <span title={d.label}>{d.label}</span>
+                        </span>
+                        <span className="val" title={d.value ? String(d.value) : isSaved ? 'Saved' : d.status}>
+                          {d.value ? String(d.value) : isSaved ? 'Saved ✓' : d.status}
+                        </span>
+                      </div>
+                      {d.reason && (
+                        <span
+                          className="muted"
+                          style={{ fontSize: 10.5, paddingLeft: 20, lineHeight: 1.3 }}
+                          title={d.reason}
+                        >
+                          {d.reason}
+                        </span>
+                      )}
+                      {canSaveAnswer && !isSaved && (
+                        <div style={{ paddingLeft: 20 }}>
+                          {!isOpen ? (
+                            <button
+                              type="button"
+                              onClick={() => setOpenReviewKey(rowKey)}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                padding: 0,
+                                fontSize: 10.5,
+                                color: 'var(--text-1)',
+                                textDecoration: 'underline',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              Fill &amp; save for future forms
+                            </button>
+                          ) : (
+                            <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
+                              <input
+                                type="text"
+                                className="input"
+                                style={{ flex: 1, fontSize: 11, padding: '4px 6px', height: 26 }}
+                                placeholder="Verified answer…"
+                                value={reviewDrafts[rowKey] ?? ''}
+                                onChange={(e) => setReviewDrafts((prev) => ({ ...prev, [rowKey]: e.target.value }))}
+                              />
+                              <button
+                                type="button"
+                                className="btn secondary sm"
+                                style={{ padding: '0 8px', height: 26, fontSize: 11 }}
+                                disabled={savingReviewKey === rowKey || !(reviewDrafts[rowKey] ?? '').trim()}
+                                onClick={() => void saveAnswerForField(rowKey, d.fieldId, d.label)}
+                              >
+                                {savingReviewKey === rowKey ? '…' : 'Save'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
             {fillResult?.warnings?.map((w, idx) => (
@@ -2922,6 +3131,9 @@ export function App() {
               </button>
               <button className="btn ghost" type="button" onClick={openAiQuestionHelper} disabled={busy}>
                 <Icon name="sparkles" size={14} /> Ask AI
+              </button>
+              <button className="btn ghost" type="button" onClick={() => void copyDebugSummary()} disabled={busy || !fillResult}>
+                <Icon name="list" size={14} /> {copiedDebug ? 'Copied' : 'Debug'}
               </button>
               <button className="btn ghost" type="button" onClick={startNewApplication} disabled={busy}>
                 <Icon name="plus" size={14} /> New

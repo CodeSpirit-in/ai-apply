@@ -25,11 +25,37 @@ export interface SuggestionsResponse {
   } | null;
   aiUsed: boolean;
 }
+export interface AtsCheckItem {
+  id: string;
+  category: 'parse' | 'contact' | 'sections' | 'dates' | 'keywords' | 'writing';
+  label: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+  fix?: string;
+  impactPts?: number;
+}
+export interface AtsFixItem {
+  title: string;
+  detail: string;
+  impactPts: number;
+  priority: 'high' | 'medium' | 'low';
+}
 export interface AtsReport {
   score: number;
+  verdict?: 'ATS_READY' | 'NEEDS_FIXES' | 'AT_RISK';
+  grade?: 'A' | 'B' | 'C' | 'D';
+  atsCompatible?: boolean;
+  wordCount?: number;
+  estimatedPages?: number;
+  parsedExperienceYears?: number | null;
   hasJd: boolean;
   breakdown: Array<{ key: string; label: string; score: number; max: number; notes: string[] }>;
+  checks?: AtsCheckItem[];
+  fixes?: AtsFixItem[];
   keywords: { mustHaveMatched: string[]; mustHaveMissing: string[]; niceMatched: string[]; niceMissing: string[]; coveragePct: number };
+  keywordPlacement?: { inExperienceOrProjects: string[]; skillsOnly: string[]; missing: string[] };
+  weakBullets?: Array<{ text: string; issues: string[] }>;
+  parsedPreview?: string;
   tips: string[];
 }
 interface TailorResponse {
@@ -101,20 +127,131 @@ function MissingKeywords({ items }: { items: string[] }) {
   );
 }
 
-/** Transparent ATS-style estimate: every point is explained, with the keyword gaps and next steps. */
+const verdictLabel: Record<string, { label: string; tone: 'green' | 'amber' | 'red' }> = {
+  ATS_READY: { label: 'ATS Ready', tone: 'green' },
+  NEEDS_FIXES: { label: 'Needs Fixes', tone: 'amber' },
+  AT_RISK: { label: 'At Risk', tone: 'red' },
+};
+
+/** Full ATS compatibility checker: verdict, parse/format/date/heading checks, keyword placement, paste-a-JD mode, prioritized fixes, and plain-text ATS preview. */
 export function AtsScorePanel({ resumeId, jobId }: { resumeId: string; jobId?: string }) {
-  const { data, isLoading, isError, error } = useQuery(atsQuery(resumeId, jobId));
-  if (isLoading) return <p className="text-xs text-muted-foreground">Scoring...</p>;
-  if (isError || !data) return <p className="text-xs text-red-600">{error instanceof Error ? error.message : 'Could not score this resume'}</p>;
+  const { data: baseData, isLoading, isError, error } = useQuery(atsQuery(resumeId, jobId));
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [jdInput, setJdInput] = useState('');
+  const [titleInput, setTitleInput] = useState('');
+  const [customReport, setCustomReport] = useState<AtsReport | null>(null);
+  const [showPreview, setShowPreview] = useState(false);
+  const [fixPreview, setFixPreview] = useState<{
+    changes: Array<{ section: string; label: string; before: string; after: string }>;
+    applied: boolean;
+    aiUsed: boolean;
+    ats: { before: number; after: number; report: AtsReport };
+  } | null>(null);
+  const queryClient = useQueryClient();
+
+  const checkMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<AtsReport>(`/resumes/${resumeId}/ats-check`, {
+        method: 'POST',
+        body: JSON.stringify({
+          jobId,
+          jobDescription: jdInput.trim() || undefined,
+          targetTitle: titleInput.trim() || undefined,
+        }),
+      }),
+    onSuccess: (report) => setCustomReport(report),
+  });
+
+  const autoFixMutation = useMutation({
+    mutationFn: (apply: boolean) =>
+      apiFetch<{
+        changes: Array<{ section: string; label: string; before: string; after: string }>;
+        applied: boolean;
+        aiUsed: boolean;
+        ats: { before: number; after: number; report: AtsReport };
+      }>(`/resumes/${resumeId}/auto-fix`, {
+        method: 'POST',
+        body: JSON.stringify({
+          jobId,
+          jobDescription: jdInput.trim() || undefined,
+          targetTitle: titleInput.trim() || undefined,
+          apply,
+        }),
+      }),
+    onSuccess: (res) => {
+      setFixPreview(res);
+      if (res.applied) {
+        setCustomReport(res.ats.report);
+        void queryClient.invalidateQueries({ queryKey: ['ats', resumeId] });
+      }
+    },
+  });
+
+  const data = customReport ?? baseData;
+  if (isLoading && !customReport) return <p className="text-xs text-muted-foreground">Scoring...</p>;
+  if ((isError || !data) && !customReport) return <p className="text-xs text-red-600">{error instanceof Error ? error.message : 'Could not score this resume'}</p>;
+  if (!data) return null;
   const rows = data.breakdown.filter((b) => b.max > 0);
+  const v = data.verdict ? verdictLabel[data.verdict] : undefined;
   return (
-    <div className="space-y-2 rounded-lg border border-border p-3 text-xs">
-      <div className="flex flex-wrap items-center gap-2">
-        <Badge tone={scoreTone(data.score)}>ATS estimate {data.score}/100</Badge>
-        {data.hasJd && <span className="text-muted-foreground">{data.keywords.coveragePct}% of this job&apos;s keywords found</span>}
-        {!data.hasJd && <span className="text-muted-foreground">General score. Open it from a job to check keyword match.</span>}
+    <div className="space-y-3 rounded-lg border border-border p-3 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge tone={scoreTone(data.score)}>ATS {data.score}/100{data.grade ? ` (${data.grade})` : ''}</Badge>
+          {v && <Badge tone={v.tone}>{v.label}</Badge>}
+          {data.parsedExperienceYears != null && (
+            <span className="text-muted-foreground">Parsed tenure: ~{data.parsedExperienceYears} yr</span>
+          )}
+          {data.wordCount != null && (
+            <span className="text-muted-foreground">{data.wordCount}w · ~{data.estimatedPages ?? 1}p</span>
+          )}
+        </div>
+        {!jobId && (
+          <Button size="sm" variant="outline" onClick={() => setPasteOpen((o) => !o)}>
+            {pasteOpen ? 'Hide JD box' : 'Check vs Job Description'}
+          </Button>
+        )}
       </div>
-      <div className="space-y-1">
+
+      {pasteOpen && (
+        <div className="space-y-2 rounded-md border border-border bg-muted/30 p-2.5">
+          <input
+            type="text"
+            className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs"
+            placeholder="Target role title (e.g., Backend Engineer)"
+            value={titleInput}
+            onChange={(e) => setTitleInput(e.target.value)}
+          />
+          <textarea
+            rows={4}
+            className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"
+            placeholder="Paste any job description to check real keyword match, placement & exact fixes…"
+            value={jdInput}
+            onChange={(e) => setJdInput(e.target.value)}
+          />
+          <div className="flex items-center gap-2">
+            <Button size="sm" disabled={checkMutation.isPending || (!jdInput.trim() && !titleInput.trim())} onClick={() => checkMutation.mutate()}>
+              {checkMutation.isPending ? 'Checking…' : 'Run ATS Check'}
+            </Button>
+            {customReport && (
+              <Button size="sm" variant="ghost" onClick={() => setCustomReport(null)}>
+                Reset
+              </Button>
+            )}
+          </div>
+          {checkMutation.isError && (
+            <p className="text-red-600">{checkMutation.error instanceof Error ? checkMutation.error.message : 'Check failed'}</p>
+          )}
+        </div>
+      )}
+
+      {data.hasJd ? (
+        <p className="text-muted-foreground">{data.keywords.coveragePct}% of this job&apos;s keywords matched.</p>
+      ) : (
+        <p className="text-muted-foreground">General parseability score. Paste a Job Description above (or open from a job) to check keyword match.</p>
+      )}
+
+      <div className="space-y-1.5">
         {rows.map((b) => (
           <div key={b.key}>
             <div className="flex justify-between">
@@ -130,16 +267,133 @@ export function AtsScorePanel({ resumeId, jobId }: { resumeId: string; jobId?: s
           </div>
         ))}
       </div>
-      {data.keywords.mustHaveMissing.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-muted-foreground">Must-have keywords not found:</span>
-          {data.keywords.mustHaveMissing.map((k) => (
-            <Badge key={k} tone="red">
-              {k}
-            </Badge>
+
+      {data.checks && data.checks.length > 0 && (
+        <div className="space-y-1 border-t border-border pt-2">
+          <p className="font-semibold">ATS Compatibility Checks</p>
+          <div className="grid gap-1.5 sm:grid-cols-2">
+            {data.checks.map((c) => (
+              <div key={c.id} className="rounded border border-border px-2 py-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium">{c.label}</span>
+                  <Badge tone={c.status === 'pass' ? 'green' : c.status === 'warn' ? 'amber' : 'red'}>
+                    {c.status.toUpperCase()}
+                  </Badge>
+                </div>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">{c.detail}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {data.keywordPlacement && data.hasJd && (
+        <div className="space-y-1 border-t border-border pt-2">
+          <p className="font-semibold">Keyword Placement</p>
+          {data.keywordPlacement.inExperienceOrProjects.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-muted-foreground">In bullets:</span>
+              {data.keywordPlacement.inExperienceOrProjects.map((k) => <Badge key={k} tone="green">{k}</Badge>)}
+            </div>
+          )}
+          {data.keywordPlacement.skillsOnly.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-muted-foreground">Skills list only (move to bullets):</span>
+              {data.keywordPlacement.skillsOnly.map((k) => <Badge key={k} tone="amber">{k}</Badge>)}
+            </div>
+          )}
+          {data.keywordPlacement.missing.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-muted-foreground">Missing must-have:</span>
+              {data.keywordPlacement.missing.map((k) => <Badge key={k} tone="red">{k}</Badge>)}
+            </div>
+          )}
+        </div>
+      )}
+
+      {data.fixes && data.fixes.length > 0 && (
+        <div className="space-y-1 border-t border-border pt-2">
+          <p className="font-semibold">How to Improve (Highest Impact First)</p>
+          <ul className="space-y-1">
+            {data.fixes.map((f) => (
+              <li key={f.title} className="rounded border border-border px-2 py-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium">{f.title}</span>
+                  <Badge tone={f.priority === 'high' ? 'red' : f.priority === 'medium' ? 'amber' : 'green'}>
+                    +{f.impactPts} pts
+                  </Badge>
+                </div>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">{f.detail}</p>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {data.weakBullets && data.weakBullets.length > 0 && (
+        <div className="space-y-1.5 border-t border-border pt-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-semibold">Bullets to Sharpen</p>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={autoFixMutation.isPending}
+              onClick={() => autoFixMutation.mutate(false)}
+            >
+              {autoFixMutation.isPending ? 'Fixing…' : 'Auto-fix bullets'}
+            </Button>
+          </div>
+          <ul className="space-y-1">
+            {data.weakBullets.map((wb, i) => (
+              <li key={i} className="rounded border border-border px-2 py-1.5 text-[11px]">
+                <p className="font-medium">&ldquo;{wb.text}&rdquo;</p>
+                <p className="text-muted-foreground">{wb.issues.join(' · ')}</p>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {fixPreview && (
+        <div className="space-y-2 rounded-md border border-primary/40 bg-primary/5 p-2.5 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold">
+              {fixPreview.applied ? 'Fixes applied!' : 'Preview fixes:'}{' '}
+              {fixPreview.ats.before} → {fixPreview.ats.after}/100 ({fixPreview.changes.length} change{fixPreview.changes.length === 1 ? '' : 's'})
+            </span>
+            {!fixPreview.applied && fixPreview.changes.length > 0 && (
+              <Button size="sm" disabled={autoFixMutation.isPending} onClick={() => autoFixMutation.mutate(true)}>
+                Apply fixes
+              </Button>
+            )}
+          </div>
+          {fixPreview.changes.slice(0, 6).map((c, idx) => (
+            <div key={idx} className="rounded border border-border bg-background px-2 py-1">
+              <p className="text-muted-foreground">{c.section} · {c.label}</p>
+              <p className="line-through text-red-600/80">{c.before}</p>
+              <p className="text-emerald-700 dark:text-emerald-400">{c.after}</p>
+            </div>
           ))}
         </div>
       )}
+
+      {data.parsedPreview && (
+        <div className="border-t border-border pt-2">
+          <button
+            type="button"
+            className="font-semibold underline underline-offset-2"
+            onClick={() => setShowPreview((p) => !p)}
+          >
+            {showPreview ? 'Hide' : 'Show'} &ldquo;What an ATS sees&rdquo; plain-text preview
+          </button>
+          {showPreview && (
+            <pre className="mt-1.5 max-h-48 overflow-auto whitespace-pre-wrap rounded border border-border bg-muted/40 p-2 font-mono text-[10.5px]">
+              {data.parsedPreview}
+            </pre>
+          )}
+        </div>
+      )}
+
       {data.tips.length > 0 && (
         <ul className="list-disc space-y-0.5 pl-4">
           {data.tips.map((t) => (
@@ -156,27 +410,66 @@ const TEMPLATE_OPTIONS = [
   { value: 'classic', label: 'Classic' },
   { value: 'compact', label: 'Compact' },
   { value: 'modern', label: 'Modern' },
+  { value: 'jake', label: "Jake's Tech" },
 ];
 
-/** Re-export a resume as PDF or DOCX in one of three ATS-safe templates, optionally fitted to one page. */
+/** Re-export a resume as PDF or DOCX in one of the ATS-safe templates, with a live PDF preview toggle. */
 export function ResumeExportButtons({ resumeId }: { resumeId: string }) {
   const [template, setTemplate] = useState('classic');
   const [fit, setFit] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [showPreview, setShowPreview] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1';
+
+  const fetchExportBlob = async (format: 'pdf' | 'docx') => {
+    const { accessToken } = getStoredTokens();
+    const q = new URLSearchParams({ format, template, ...(fit ? { maxPages: fit } : {}) });
+    const res = await fetch(`${apiBase}/resumes/${resumeId}/export?${q}`, {
+      headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
+    });
+    if (!res.ok) throw new Error('Export failed');
+    return res.blob();
+  };
+
+  React.useEffect(() => {
+    if (!showPreview) return undefined;
+    let active = true;
+    let created: string | null = null;
+    setPreviewLoading(true);
+    setErr(null);
+    void fetchExportBlob('pdf')
+      .then((blob) => {
+        if (!active) return;
+        created = URL.createObjectURL(blob);
+        setPreviewUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return created;
+        });
+      })
+      .catch((e) => {
+        if (active) setErr(e instanceof Error ? e.message : 'Preview failed');
+      })
+      .finally(() => {
+        if (active) setPreviewLoading(false);
+      });
+    return () => {
+      active = false;
+      if (created) URL.revokeObjectURL(created);
+    };
+  }, [showPreview, template, fit, resumeId]);
+
   const run = async (format: 'pdf' | 'docx') => {
     setBusy(format);
     setErr(null);
     try {
-      const { accessToken } = getStoredTokens();
-      const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1';
-      const q = new URLSearchParams({ format, template, ...(fit ? { maxPages: fit } : {}) });
-      const res = await fetch(`${apiBase}/resumes/${resumeId}/export?${q}`, { headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {} });
-      if (!res.ok) throw new Error('Export failed');
-      const url = URL.createObjectURL(await res.blob());
+      const url = URL.createObjectURL(await fetchExportBlob(format));
       const a = document.createElement('a');
       a.href = url;
-      a.download = `resume.${format}`;
+      a.download = `resume-${template}.${format}`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -188,26 +481,44 @@ export function ResumeExportButtons({ resumeId }: { resumeId: string }) {
     }
   };
   return (
-    <div className="flex flex-wrap items-center gap-2 text-xs">
-      <select className="h-8 rounded-lg border border-border bg-background px-2" value={template} onChange={(e) => setTemplate(e.target.value)}>
-        {TEMPLATE_OPTIONS.map((t) => (
-          <option key={t.value} value={t.value}>
-            {t.label}
-          </option>
-        ))}
-      </select>
-      <select className="h-8 rounded-lg border border-border bg-background px-2" value={fit} onChange={(e) => setFit(e.target.value)}>
-        <option value="">Any length</option>
-        <option value="1">Fit to 1 page</option>
-        <option value="2">Fit to 2 pages</option>
-      </select>
-      <Button size="sm" variant="outline" type="button" disabled={busy !== null} onClick={() => void run('pdf')}>
-        {busy === 'pdf' ? 'Preparing...' : 'Download PDF'}
-      </Button>
-      <Button size="sm" variant="outline" type="button" disabled={busy !== null} onClick={() => void run('docx')}>
-        {busy === 'docx' ? 'Preparing...' : 'Download DOCX'}
-      </Button>
-      {err && <span className="text-red-600">{err}</span>}
+    <div className="space-y-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        <select className="h-8 rounded-lg border border-border bg-background px-2" value={template} onChange={(e) => setTemplate(e.target.value)}>
+          {TEMPLATE_OPTIONS.map((t) => (
+            <option key={t.value} value={t.value}>
+              {t.label}
+            </option>
+          ))}
+        </select>
+        <select className="h-8 rounded-lg border border-border bg-background px-2" value={fit} onChange={(e) => setFit(e.target.value)}>
+          <option value="">Any length</option>
+          <option value="1">Fit to 1 page</option>
+          <option value="2">Fit to 2 pages</option>
+        </select>
+        <Button size="sm" variant="outline" type="button" onClick={() => setShowPreview((p) => !p)}>
+          {showPreview ? 'Hide preview' : 'Live preview'}
+        </Button>
+        <Button size="sm" variant="outline" type="button" disabled={busy !== null} onClick={() => void run('pdf')}>
+          {busy === 'pdf' ? 'Preparing...' : 'Download PDF'}
+        </Button>
+        <Button size="sm" variant="outline" type="button" disabled={busy !== null} onClick={() => void run('docx')}>
+          {busy === 'docx' ? 'Preparing...' : 'Download DOCX'}
+        </Button>
+        {err && <span className="text-red-600">{err}</span>}
+      </div>
+      {showPreview && (
+        <div className="overflow-hidden rounded-lg border border-border bg-muted/30">
+          {previewLoading ? (
+            <p className="p-4 text-center text-muted-foreground">Rendering {template} preview…</p>
+          ) : previewUrl ? (
+            <iframe
+              src={previewUrl}
+              title={`Resume preview (${template})`}
+              className="h-[540px] w-full bg-white"
+            />
+          ) : null}
+        </div>
+      )}
     </div>
   );
 }

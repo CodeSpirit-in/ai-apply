@@ -383,13 +383,20 @@ export function buildTemplateOutreach(params: OutreachDraftParams): OutreachDraf
     const expOptions = exp && (introduces || !projectFirst) ? experienceLines(exp, 'full') : [''];
     // A follow-up, thank-you or reply carries one piece of evidence, not a pitch.
     const oneProof = !introduces && exp;
-    const projOptions = projects[0] && !(oneProof && !projectFirst) ? projectLines(projects[0], Boolean(exp) && !projectFirst) : [''];
-    const second = projects[1] && introduces && !exp ? projectLines(projects[1], true) : [''];
+    const projOptions = projects[0] && !(oneProof && !projectFirst) ? projectLines(projects[0], false) : [''];
+    const second = projects[1] && introduces ? projectLines(projects[1], false) : [''];
     const signoff = name ? `Thanks,\n${name}` : 'Thanks';
-    const compose = (e: string, p: string, s: string) =>
-      [`${hi} ${[openerInline, about].filter(Boolean).join(' ')}`, ...(projectFirst && introduces ? [p, s, e] : [e, p, s]), !e && !p ? skillLine : '', ask, signoff]
+    const bulletBlock = (items: string[]) => {
+      const clean = items.map((x) => x.trim()).filter(Boolean);
+      return clean.length ? clean.map((x) => `• ${x}`).join('\n') : '';
+    };
+    const compose = (e: string, p: string, s: string) => {
+      const ordered = projectFirst && introduces ? [p, s, e] : [e, p, s];
+      const highlights = bulletBlock(ordered);
+      return [`${hi} ${[openerInline, about].filter(Boolean).join(' ')}`, highlights || skillLine, ask, signoff]
         .filter(Boolean)
         .join('\n\n');
+    };
     // Richest first: full evidence, then shorter clauses, then without the second and first project.
     const variants = [
       ...second.map((s) => compose(expOptions[0], projOptions[0], s)),
@@ -422,10 +429,18 @@ export function buildTemplateOutreach(params: OutreachDraftParams): OutreachDraf
               : `Interested in ${about1}${from}`;
   const fit = (lines: string[], max: number) => lines.find((l) => l.length <= max) ?? lines[lines.length - 1] ?? '';
   const expShort = exp ? experienceLines(exp, 'short') : [];
-  const expLine = exp ? fit(expShort.length ? expShort : experienceLines(exp, 'full'), 260) : '';
-  const projLine = projects[0] ? fit(projectLines(projects[0], Boolean(exp) && introduces && !projectFirst), 240) : '';
-  const evidence = introduces ? (projectFirst ? [projLine, expLine] : [expLine, projLine]) : [projectFirst || !expLine ? projLine : expLine];
-  const middle = evidence.filter(Boolean).join(' ') || skillLine;
+  const expLine = exp ? fit(expShort.length ? expShort : experienceLines(exp, 'full'), 220) : '';
+  const projLine = projects[0] ? fit(projectLines(projects[0], false), 200) : '';
+  const projLine2 = introduces && projects[1] ? fit(projectLines(projects[1], false), 190) : '';
+  const evidence = (introduces
+    ? projectFirst
+      ? [projLine, projLine2, expLine]
+      : [expLine, projLine, projLine2]
+    : [projectFirst || !expLine ? projLine : expLine]
+  )
+    .filter(Boolean)
+    .slice(0, 3);
+  const middle = evidence.length > 0 ? evidence.map((line) => `• ${line}`).join('\n') : skillLine;
   const emailAsk =
     params.intent === 'REFERRAL'
       ? `I have attached my resume. ${ask}`

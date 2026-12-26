@@ -1,12 +1,12 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Loader2, Plus, Rocket, Search, Square, Trash2, X } from 'lucide-react';
+import { ExternalLink, Loader2, Plus, Rocket, Search, Square, Trash2, X } from 'lucide-react';
 import type { JobDto } from '@applypilot/shared-types';
 import { AppGate } from '@/components/app-gate';
 import { QueueResumeModal, type QueueTargetJob } from '@/components/queue-resume-modal';
 import { Badge, Button, Card, Input } from '@/components/ui';
-import { matchesJobFilter, type JobLevelInfo } from '@applypilot/config';
+import { CHROME_WEB_STORE_URL, matchesJobFilter, type JobLevelInfo } from '@applypilot/config';
 import { JobFilterBar, JobLevelLabel } from '@/components/job-filter-bar';
 import { apiFetch } from '@/lib/api';
 import { safeHref } from '@/lib/safe-url';
@@ -169,8 +169,16 @@ function StartupBoardsContent() {
       </div>
 
       {connected === false && (
-        <Card className="border-amber-500/40 p-4 text-sm">
-          JobSpirit extension not detected. Install or reload it, then refresh this page.
+        <Card className="flex flex-wrap items-center justify-between gap-3 border-amber-500/40 p-4 text-sm">
+          <span>JobSpirit extension not detected. Install it from the Chrome Web Store (or reload it) and refresh this page.</span>
+          <a
+            href={CHROME_WEB_STORE_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-semibold hover:bg-accent"
+          >
+            Install Chrome extension <ExternalLink className="h-3.5 w-3.5" />
+          </a>
         </Card>
       )}
       {error && <Card className="border-red-500/40 p-4 text-sm text-red-600">{error}</Card>}

@@ -2,6 +2,7 @@ import {
   attachDocumentToInput,
   checkFileAccept,
   detectATSAdapter,
+  dismissUploadPopups,
   getAdapterByPlatform,
   inferSemanticKey,
   listAdapterPlatforms,
@@ -965,5 +966,63 @@ describe('ATSAdapters', () => {
     } finally {
       (globalThis as { HTMLSelectElement?: unknown }).HTMLSelectElement = origHTMLSelect;
     }
+  });
+
+  it('auto-clicks OK on safe resume upload popups while ignoring unsafe and multi-field dialogs', () => {
+    const makeBtn = (text: string) => {
+      let clicks = 0;
+      return {
+        textContent: text,
+        disabled: false,
+        getAttribute: () => null,
+        dispatchEvent: (ev: { type?: string }) => {
+          if (ev?.type === 'click') clicks += 1;
+          return true;
+        },
+        click: () => {
+          clicks += 1;
+        },
+        getClicks: () => clicks,
+      };
+    };
+
+    const makeDialog = (text: string, buttons: ReturnType<typeof makeBtn>[], inputCount = 0) => ({
+      textContent: text,
+      getAttribute: () => null,
+      querySelectorAll: (sel: string) => {
+        if (sel.includes('input:not')) return Array.from({ length: inputCount }, () => ({}));
+        if (sel.includes('textarea, select')) return [];
+        if (sel.includes('button')) return buttons;
+        return [];
+      },
+    });
+
+    const okBtn = makeBtn('OK');
+    const cancelBtn = makeBtn('Cancel');
+    const safePopup = makeDialog('Resume uploaded successfully. Do you want to autofill your form?', [cancelBtn, okBtn]);
+
+    const unsafeSubmitBtn = makeBtn('Confirm');
+    const unsafeSubmitPopup = makeDialog('Confirm submission of your application?', [unsafeSubmitBtn]);
+
+    const captchaBtn = makeBtn('Continue');
+    const captchaPopup = makeDialog('Verify you are human CAPTCHA challenge', [captchaBtn]);
+
+    const easyApplyBtn = makeBtn('Continue');
+    const easyApplyModal = makeDialog('Upload your resume to complete your application', [easyApplyBtn], 3);
+
+    const doc = {
+      querySelectorAll: () => [safePopup, unsafeSubmitPopup, captchaPopup, easyApplyModal],
+    } as unknown as Document;
+
+    const clicked = dismissUploadPopups(doc);
+    expect(clicked).toEqual(['OK']);
+    expect(okBtn.getClicks()).toBeGreaterThanOrEqual(1);
+    expect(cancelBtn.getClicks()).toBe(0);
+    expect(unsafeSubmitBtn.getClicks()).toBe(0);
+    expect(captchaBtn.getClicks()).toBe(0);
+    expect(easyApplyBtn.getClicks()).toBe(0);
+
+    // Calling again on the same popup does not click twice.
+    expect(dismissUploadPopups(doc)).toEqual([]);
   });
 });

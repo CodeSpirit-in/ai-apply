@@ -18,7 +18,7 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
-import { limitAdvice } from '@applypilot/config';
+import { CHROME_WEB_STORE_URL, limitAdvice } from '@applypilot/config';
 import type {
   AutoApplyQueueItemDto,
   AutoApplyQueueStatus,
@@ -249,7 +249,7 @@ export function AutoApplyPanel({ compact = false }: { compact?: boolean }) {
     if (!ping.connected) {
       setFeedback({
         tone: 'red',
-        text: 'JobSpirit Chrome Extension is not responding on this tab. Open chrome://extensions, reload JobSpirit, and refresh this page.',
+        text: 'JobSpirit Chrome Extension is not detected on this tab. Install it from the Chrome Web Store (or reload if already installed) and refresh this page.',
       });
       return;
     }
@@ -305,11 +305,21 @@ export function AutoApplyPanel({ compact = false }: { compact?: boolean }) {
                   ? 'Checking extension bridge…'
                   : extConnected
                     ? 'Extension connected — ready to open & autofill tabs'
-                    : 'Extension not detected — reload chrome://extensions & refresh'}
+                    : 'Extension not detected — install from Chrome Web Store or refresh'}
               </p>
             </div>
           </div>
           <div className="flex items-center gap-2">
+            {extConnected === false && (
+              <a
+                href={CHROME_WEB_STORE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 rounded-md border border-border px-2.5 py-1 text-xs font-medium hover:bg-accent"
+              >
+                Install <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
             <Badge tone={extConnected ? 'green' : 'red'}>
               {extConnected ? 'Connected ✓' : 'Offline'}
             </Badge>

@@ -16,6 +16,7 @@ import { buildFactBank } from '../src/ai/quality/fact-bank';
 import { checkGrounding } from '../src/ai/quality/grounding';
 import { checkStyle } from '../src/ai/quality/humanizer';
 import { digestContext, roleFromText } from '../src/ai/quality/outreach-context';
+import { STARTER_OUTREACH_TEMPLATES, TEMPLATE_VARIABLES, fillTemplate } from '../src/ai/quality/email-engine';
 import { toClause } from '../src/ai/quality/outreach-template';
 import {
   buildRawMessage,
@@ -161,6 +162,9 @@ describe('outreach: AI drafts', () => {
     expect(d.body).not.toMatch(/express my interest|would welcome a chance|love to be considered|My core strengths:|Thank you for your time\./i);
     expect(d.body).toContain('built REST APIs in TypeScript');
     expect(d.body).not.toContain('..');
+    // Each experience and project sits on its own scannable bullet line.
+    expect(d.body).toMatch(/^• .*built REST APIs in TypeScript/m);
+    expect(d.body).toMatch(/^• .*JobPilot/m);
   });
 
   it('fallback LinkedIn note uses safe 200-char target, proper article, and never truncates the ask', () => {
@@ -194,6 +198,8 @@ describe('outreach: AI drafts', () => {
     });
     expect(dm.body).toContain("I'm an SDE Intern.");
     expect(dm.body).toContain('as an SDE Intern at Acme');
+    expect(dm.body).toMatch(/^• .*as an SDE Intern at Acme/m);
+    expect(dm.body).toMatch(/^• .*JobPilot/m);
     expect(dm.body).not.toContain('..');
   });
 
@@ -644,5 +650,24 @@ describe('extension: outreach draft requests', () => {
     expect(intentFromChat([])).toBe('COLD');
     expect(intentFromChat([{ from: 'me', text: 'Hi' }, { from: 'them', text: 'Hello' }])).toBe('REPLY');
     expect(intentFromChat([{ from: 'them', text: 'Hello' }, { from: 'me', text: 'Hi' }])).toBe('FOLLOW_UP');
+  });
+
+  it('ships 10 valid starter templates and strips empty optional proof bullets cleanly', () => {
+    expect(STARTER_OUTREACH_TEMPLATES).toHaveLength(10);
+    for (const tpl of STARTER_OUTREACH_TEMPLATES) {
+      const vars = [...`${tpl.subject}\n${tpl.body}`.matchAll(/\{\{\s*([a-z_]+)\s*\}\}/gi)].map((m) => m[1].toLowerCase());
+      for (const v of vars) expect(TEMPLATE_VARIABLES).toContain(v);
+    }
+    const filled = fillTemplate(STARTER_OUTREACH_TEMPLATES[0].body, {
+      recruiter_first_name: 'Priya',
+      company: 'Northwind',
+      role: 'Backend Engineer',
+      signature: 'Shivam',
+      top_experience: 'SDE at Acme: cut latency 40%',
+      // top_project and top_skills intentionally missing
+    });
+    expect(filled.unresolved).toEqual([]);
+    expect(filled.text).toContain('• Experience: SDE at Acme: cut latency 40%');
+    expect(filled.text).not.toMatch(/• Project:|• Core skills:/);
   });
 });

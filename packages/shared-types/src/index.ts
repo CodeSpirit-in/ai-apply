@@ -658,6 +658,9 @@ export interface ATSAdapter {
     doc?: Document,
     onResolveOption?: (label: string, targetValue: string, options: string[]) => Promise<string | null>,
     extraFiles?: AutofillExtraFiles,
+    onResolveOptionsBatch?: (
+      items: Array<{ id: string; label: string; desiredValue: string; options: string[] }>,
+    ) => Promise<Array<string | null>>,
   ): Promise<FillResult>;
   advanceToNextStep?(doc?: Document): Promise<StepAdvanceResult>;
   validateForm(doc?: Document): Promise<ValidationResult>;

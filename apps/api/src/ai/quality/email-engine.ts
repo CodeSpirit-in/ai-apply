@@ -54,8 +54,8 @@ export interface OutreachEngineContext {
 }
 
 const INTENT_GUIDE: Record<EmailIntent, string> = {
-  COLD: 'First contact. Open with the role and one specific reason for this role/company taken from the job text (if there is any). Then ONE relevant real experience with what was done and its result, and ONE relevant real project only if it adds something new. Mention the resume is attached (email). End with one low-pressure question.',
-  REFERRAL: 'Asking for a referral or an intro. Respect their time: say what you are applying for, give one line of relevant proof, make it easy to say yes or no, offer to send a two-line blurb they can forward.',
+  COLD: 'First contact. Open with one short line naming the role and a specific reason for this role/company taken from the job text (if there is any). Then list 2-3 separate short bullet points (each on its own line starting with "• "): one bullet for the closest experience achievement, and one separate bullet per relevant project (never combine multiple projects or achievements into a single paragraph). Mention the resume is attached (email). End with one low-pressure question.',
+  REFERRAL: 'Asking for a referral or an intro. Respect their time: open with what you are applying for, list 1-2 short separate bullet points ("• ") for the closest experience or project proof (never cram them into one paragraph), make it easy to say yes or no, and offer to send a two-line blurb they can forward.',
   FOLLOW_UP: 'Follow-up to an earlier message or application with no reply yet. Short and polite, add ONE new useful detail (a relevant real achievement), restate the ask lightly. No guilt-tripping.',
   THANK_YOU: 'Thank-you after an interview or call. Thank them for something specific ONLY if the context or chat provides it (never invent details of the conversation), reinforce fit in one sentence, and say you are keen to continue.',
   REPLY: 'Reply to the latest message in RecentChat. Answer what they asked first, then add at most one relevant fact. If they ask for something the data does not contain (salary, dates, availability), say you will confirm it; never guess. Keep it short and natural.',
@@ -100,9 +100,144 @@ export interface TemplateVars {
   my_name?: string;
   my_first_name?: string;
   signature?: string;
+  top_experience?: string;
+  top_project?: string;
+  top_skills?: string;
+  years_experience?: string;
+  location?: string;
+  linkedin_url?: string;
+  github_url?: string;
+  portfolio_url?: string;
+  email?: string;
+  phone?: string;
 }
 
-export const TEMPLATE_VARIABLES = ['recruiter_first_name', 'recruiter_name', 'company', 'role', 'my_name', 'my_first_name', 'signature'] as const;
+export const TEMPLATE_VARIABLES = [
+  'recruiter_first_name',
+  'recruiter_name',
+  'company',
+  'role',
+  'my_name',
+  'my_first_name',
+  'signature',
+  'top_experience',
+  'top_project',
+  'top_skills',
+  'years_experience',
+  'location',
+  'linkedin_url',
+  'github_url',
+  'portfolio_url',
+  'email',
+  'phone',
+] as const;
+
+const OPTIONAL_TEMPLATE_VARS = new Set<string>([
+  'recruiter_first_name',
+  'recruiter_name',
+  'top_experience',
+  'top_project',
+  'top_skills',
+  'years_experience',
+  'location',
+  'linkedin_url',
+  'github_url',
+  'portfolio_url',
+  'email',
+  'phone',
+]);
+
+export interface StarterOutreachTemplate {
+  id: string;
+  name: string;
+  channel: 'EMAIL' | 'LINKEDIN';
+  intent: EmailIntent;
+  subject: string;
+  body: string;
+}
+
+export const STARTER_OUTREACH_TEMPLATES: StarterOutreachTemplate[] = [
+  {
+    id: 'starter-cold-direct',
+    name: 'Cold Email — Direct Role (Bulleted)',
+    channel: 'EMAIL',
+    intent: 'COLD',
+    subject: 'Application: {{role}} at {{company}} — {{my_name}}',
+    body: 'Hi {{recruiter_first_name}},\n\nI recently applied for the {{role}} role at {{company}} and wanted to share a quick snapshot:\n\n• Experience: {{top_experience}}\n• Project: {{top_project}}\n• Core skills: {{top_skills}}\n\nMy resume is attached for review. Would you be open to a quick 10-minute chat this week?\n\nBest regards,\n{{signature}}',
+  },
+  {
+    id: 'starter-cold-proof',
+    name: 'Cold Email — Proof-First (Hiring Manager)',
+    channel: 'EMAIL',
+    intent: 'COLD',
+    subject: '{{role}} at {{company}} — {{my_name}}',
+    body: 'Hi {{recruiter_first_name}},\n\nI noticed the {{role}} opening at {{company}}. A couple of relevant highlights:\n\n• {{top_experience}}\n• {{top_project}}\n\nMy resume is attached (GitHub: {{github_url}}). Worth a short call this week?\n\nThanks,\n{{signature}}',
+  },
+  {
+    id: 'starter-cold-fresher',
+    name: 'Cold Email — Fresher / Intern',
+    channel: 'EMAIL',
+    intent: 'COLD',
+    subject: '{{role}} candidate — {{top_skills}} | {{my_name}}',
+    body: 'Hi {{recruiter_first_name}},\n\nI am reaching out about the {{role}} opportunity at {{company}}:\n\n• Flagship project: {{top_project}}\n• Prior work: {{top_experience}}\n• Stack: {{top_skills}}\n\nResume is attached (Portfolio: {{portfolio_url}}). Could you point me to the right next step?\n\nBest,\n{{signature}}',
+  },
+  {
+    id: 'starter-referral-email',
+    name: 'Cold Email — Referral Request',
+    channel: 'EMAIL',
+    intent: 'REFERRAL',
+    subject: 'Quick referral question: {{role}} at {{company}}',
+    body: 'Hi {{recruiter_first_name}},\n\nI am applying for the {{role}} role at {{company}} and noticed you are on the team.\n\n• {{top_experience}}\n• {{top_project}}\n\nIf you are comfortable referring me, I would really appreciate it — happy to send a 2-line blurb + resume (attached). No worries if you are busy!\n\nBest regards,\n{{signature}}',
+  },
+  {
+    id: 'starter-cold-speculative',
+    name: 'Cold Email — Speculative / Future Roles',
+    channel: 'EMAIL',
+    intent: 'COLD',
+    subject: 'Interested in {{role}} work at {{company}}',
+    body: 'Hi {{recruiter_first_name}},\n\nI have been following {{company}} and wanted to introduce myself for upcoming {{role}} roles:\n\n• {{top_experience}}\n• {{top_project}}\n• Skills: {{top_skills}}\n\nResume is attached. Glad to stay on your radar even if you are not hiring immediately.\n\nThanks,\n{{signature}}',
+  },
+  {
+    id: 'starter-followup-email',
+    name: 'Follow-Up #1 — 4–5 Days Later',
+    channel: 'EMAIL',
+    intent: 'FOLLOW_UP',
+    subject: 'Following up: {{role}} at {{company}}',
+    body: 'Hi {{recruiter_first_name}},\n\nJust following up briefly on my note for the {{role}} role at {{company}}.\n\n• Additional highlight: {{top_project}}\n\nStill very interested — let me know if anything else would help.\n\nBest,\n{{signature}}',
+  },
+  {
+    id: 'starter-thankyou-email',
+    name: 'Post-Interview Thank-You',
+    channel: 'EMAIL',
+    intent: 'THANK_YOU',
+    subject: 'Thank you — {{role}} conversation at {{company}}',
+    body: 'Hi {{recruiter_first_name}},\n\nThank you for taking the time to speak with me about the {{role}} role at {{company}}.\n\nTalking through the team made me even more excited to contribute with {{top_skills}}. Looking forward to next steps!\n\nWarm regards,\n{{signature}}',
+  },
+  {
+    id: 'starter-linkedin-note',
+    name: 'LinkedIn Connection Note (≤ 200 chars)',
+    channel: 'LINKEDIN',
+    intent: 'COLD',
+    subject: '',
+    body: 'Hi {{recruiter_first_name}}, I applied for {{role}} at {{company}} and work with {{top_skills}}. Would love to connect!',
+  },
+  {
+    id: 'starter-linkedin-dm',
+    name: 'LinkedIn Recruiter DM (Bulleted)',
+    channel: 'LINKEDIN',
+    intent: 'COLD',
+    subject: '',
+    body: 'Hi {{recruiter_first_name}},\n\nI saw the {{role}} opening at {{company}} and wanted to reach out directly:\n\n• {{top_experience}}\n• {{top_project}}\n• Skills: {{top_skills}}\n\nHappy to share my resume or apply through your preferred link!\n\nThanks,\n{{my_first_name}}',
+  },
+  {
+    id: 'starter-linkedin-referral',
+    name: 'LinkedIn Referral / Follow-Up DM',
+    channel: 'LINKEDIN',
+    intent: 'REFERRAL',
+    subject: '',
+    body: 'Hi {{recruiter_first_name}},\n\nThanks for connecting! I am very interested in the {{role}} role at {{company}}.\n\n• {{top_experience}}\n• {{top_project}}\n\nWould you be open to pointing me to the hiring manager or sharing a referral? No pressure either way!\n\n— {{my_first_name}}',
+  },
+];
 
 export function fillTemplate(text: string, vars: TemplateVars): { text: string; unresolved: string[] } {
   const unresolved: string[] = [];
@@ -114,11 +249,16 @@ export function fillTemplate(text: string, vars: TemplateVars): { text: string; 
     }
     const v = vars[k];
     if (v) return v;
-    // A missing recruiter name is normal ("Hi," instead of "Hi Priya,"); anything else must be known.
-    if (k !== 'recruiter_first_name' && k !== 'recruiter_name') unresolved.push(key);
+    if (!OPTIONAL_TEMPLATE_VARS.has(k)) unresolved.push(key);
     return '';
   });
-  out = out.replace(/\b(Hi|Hello|Dear|Hey)\s+,/g, '$1,').replace(/\b(Hi|Hello|Dear|Hey)\s+$/gm, '$1,');
+  out = out
+    .replace(/\b(Hi|Hello|Dear|Hey)\s+,/g, '$1,')
+    .replace(/\b(Hi|Hello|Dear|Hey)\s+$/gm, '$1,')
+    // Remove bullet or labelled link lines whose optional variable resolved to empty.
+    .replace(/^[ \t]*•[ \t]*(?:[A-Za-z ]+:\s*)?$\n?/gm, '')
+    .replace(/\s*\(\s*(?:GitHub|Portfolio|LinkedIn):\s*\)/gi, '')
+    .replace(/\n{3,}/g, '\n\n');
   return { text: out, unresolved: [...new Set(unresolved)] };
 }
 
@@ -231,10 +371,10 @@ function lengthRule(input: OutreachInput): string {
       const targetLimit = input.maxChars ? limit : Math.min(limit, 200);
       return `LinkedIn connection note of AT MOST ${targetLimit} characters (keep the ask intact at the end, never truncate mid-sentence). No subject.`;
     }
-    return `LinkedIn direct message of ${Math.min(450, limit - 100)}-${Math.min(limit, 800)} characters in 3-4 short paragraphs. No subject. End with the candidate's first name.`;
+    return `LinkedIn direct message of ${Math.min(450, limit - 100)}-${Math.min(limit, 800)} characters. Open with 1 short line, then put EACH relevant experience/project on its own short bullet line starting with "• " (max 2-3 crisp bullets, never one merged paragraph), then 1 short closing ask. No subject. End with the candidate's first name.`;
   }
   const [lo, hi] = EMAIL_TARGET[input.intent];
-  return `Email body of ${lo}-${hi} words in short plain paragraphs. Stop after the last sentence: no "Best regards", name or contact lines, they are added automatically. A specific subject under 70 characters (not generic).`;
+  return `Email body of ${lo}-${hi} words: 1 short opening line, then 2-3 separate short bullet points ("• ", one line per experience/project — never merge achievements or projects into one paragraph), then 1 short closing ask line. Stop after the last sentence: no "Best regards", name or contact lines, they are added automatically. A specific subject under 70 characters (not generic).`;
 }
 
 /** Who the candidate is. No contact details, salary, notice period or personal data. */
@@ -277,7 +417,7 @@ function buildPrompt(input: OutreachInput, ctx: OutreachEngineContext, rel: Rele
     improving
       ? "IMPROVE RULES: 1) Keep the user's meaning, tone, paragraph structure and signature phrases. 2) Fix grammar and remove filler or clichés. 3) Add AT MOST two concrete specifics taken from FACTS (the role/company, or one relevant achievement). 4) Never change facts the user wrote. 5) Keep the length within about 25% of the original. 6) Do not add a new ask if the user already has one."
       : '',
-    'RULES: use ONLY the FACTS and CANDIDATE data. Never invent employers, projects, tools, numbers, outcomes or details of a past conversation. Pick the one or two facts closest to this job and say what was done and what came of it, in plain words; do not list skills. No placeholders in brackets.',
+    'RULES: use ONLY the FACTS and CANDIDATE data. Never invent employers, projects, tools, numbers, outcomes or details of a past conversation. Pick the 2-3 facts closest to this job and put EACH experience/project on its OWN short bullet line starting with "• " (one crisp line each — never combine multiple projects or achievements into one paragraph). Do not dump a raw skill list. No placeholders in brackets.',
     input.channel === 'EMAIL' && (input.intent === 'COLD' || input.intent === 'REFERRAL') && !improving ? 'Mention that the resume is attached.' : '',
     styleGuide(voice, { bannedPhrases: w.bannedPhrases, sample: w.sampleWriting?.slice(0, 2).map((x) => safeProfileText(x, 700)).filter(Boolean) }),
     usedOpeners.length ? `Already used in recent messages, so open differently: ${usedOpeners.map((o) => `"${o}..."`).join(', ')}` : '',
@@ -347,7 +487,12 @@ function echoableText(input: OutreachInput, profile: CandidateProfileDto): strin
 const allowedNames = (input: OutreachInput, profile: CandidateProfileDto): string[] =>
   [input.company, input.roleTitle, input.recruiterName, firstNameOf(input.recruiterName), profile.fullName].filter(Boolean) as string[];
 
-function templateVars(input: OutreachInput, profile: CandidateProfileDto): TemplateVars {
+function templateVars(input: OutreachInput, profile: CandidateProfileDto, bank?: FactBank): TemplateVars {
+  const topExp = bank?.facts.find((f) => f.type === 'experience');
+  const topProj = bank?.facts.find((f) => f.type === 'project');
+  const expText = topExp ? (topExp.title && topExp.title !== topExp.text ? `${topExp.title}: ${clipText(topExp.text, 120)}` : clipText(topExp.text, 140)) : '';
+  const projText = topProj ? (topProj.title && topProj.title !== topProj.text ? `${topProj.title}: ${clipText(topProj.text, 120)}` : clipText(topProj.text, 140)) : '';
+  const skills = bank?.skills.size ? [...bank.skills].slice(0, 4).join(', ') : (profile.skills ?? []).slice(0, 4).map((s) => s.name).join(', ');
   return {
     recruiter_name: input.recruiterName,
     recruiter_first_name: firstNameOf(input.recruiterName),
@@ -356,12 +501,22 @@ function templateVars(input: OutreachInput, profile: CandidateProfileDto): Templ
     my_name: profile.fullName,
     my_first_name: firstNameOf(profile.fullName),
     signature: profile.preferences?.writing?.signature || profile.fullName,
+    top_experience: expText || undefined,
+    top_project: projText || undefined,
+    top_skills: skills || undefined,
+    years_experience: profile.experienceYears != null ? String(profile.experienceYears) : undefined,
+    location: profile.location || undefined,
+    linkedin_url: profile.linkedinUrl || undefined,
+    github_url: profile.githubUrl || undefined,
+    portfolio_url: profile.portfolioUrl || undefined,
+    email: profile.email || undefined,
+    phone: profile.phone || undefined,
   };
 }
 
 /** Fills the user's template without a model. Null when a variable is unknown. */
 function fillUserTemplate(input: OutreachInput, ctx: Pick<OutreachEngineContext, 'bank' | 'profile'>): OutreachOutput | null {
-  const vars = templateVars(input, ctx.profile);
+  const vars = templateVars(input, ctx.profile, ctx.bank);
   const body = fillTemplate(input.template!.body, vars);
   const subj = fillTemplate(input.template!.subject ?? '', vars);
   if (body.unresolved.length || subj.unresolved.length) return null;
@@ -433,7 +588,7 @@ export async function writeOutreach(input: OutreachInput, ctx: OutreachEngineCon
   if (!ctx.provider.isConfigured() || ctx.provider.providerName === 'mock') return null;
 
   const improving = input.template?.mode === 'improve';
-  const vars = templateVars(input, profile);
+  const vars = templateVars(input, profile, bank);
   // Variables inside the user's template are filled first so the model sees the real names and cannot invent them.
   const filled = improving ? fillTemplate(input.template!.body, vars) : null;
   if (improving && filled!.unresolved.length) return null;

@@ -2,6 +2,9 @@ import type { ATSSupportedPlatform, ApplicationStatus, BillingCycle, PlanCode, P
 
 export const API_PREFIX = '/api/v1';
 
+export const CHROME_WEB_STORE_URL =
+  'https://chromewebstore.google.com/detail/jobspirit-%E2%80%94-ai-job-applic/npimoncppkcjgjkdbbjcffbmhoaldjog';
+
 export const QUEUE_NAMES = {
   RESUME_PARSE: 'resume-parse',
   JOB_INGESTION: 'job-ingestion',

@@ -33,7 +33,7 @@ import { decryptSecret, encryptSecret } from '../common/ai-keys.util';
 import { CurrentUser, type AuthenticatedUser } from '../common/current-user.decorator';
 import { guardAiOutput, looksLikePromptLeak, sanitizeUntrusted } from '../common/ai-guard';
 import { MockAIProvider, buildTemplateOutreach } from '../ai/ai-provider';
-import { type EmailIntent, type OutreachInput, type OutreachOutput, TEMPLATE_VARIABLES, writeOutreach } from '../ai/quality/email-engine';
+import { type EmailIntent, type OutreachInput, type OutreachOutput, STARTER_OUTREACH_TEMPLATES, TEMPLATE_VARIABLES, writeOutreach } from '../ai/quality/email-engine';
 import { writeLinkedIn } from '../ai/quality/linkedin-engine';
 import { templateSubjects } from '../ai/quality/outreach-template';
 import { buildOutreachBank, digestContext, dropPrivateLines, roleFromText } from '../ai/quality/outreach-context';
@@ -921,6 +921,13 @@ export class OutreachController {
   @Delete('gmail')
   gmailDisconnect(@CurrentUser() user: AuthenticatedUser) {
     return this.gmail.disconnect(user.userId);
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
+  @Get('starter-templates')
+  starterTemplates() {
+    return STARTER_OUTREACH_TEMPLATES;
   }
 
   @ApiBearerAuth()

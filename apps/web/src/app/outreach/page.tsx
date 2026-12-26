@@ -139,6 +139,11 @@ function OutreachContent() {
     queryKey: ['gmail-status'],
     queryFn: () => apiFetch<GmailStatus>('/outreach/gmail/status'),
   });
+  const starterTemplates = useQuery({
+    queryKey: ['outreach-starter-templates'],
+    queryFn: () => apiFetch<Array<{ id: string; name: string; channel: Channel; intent: (typeof INTENTS)[number]['value']; subject: string; body: string }>>('/outreach/starter-templates'),
+    staleTime: 10 * 60_000,
+  });
   const history = useQuery({
     queryKey: ['outreach-history'],
     queryFn: () => apiFetch<History>('/outreach/history?limit=30'),
@@ -563,6 +568,34 @@ function OutreachContent() {
             </div>
           )}
 
+          {Boolean(starterTemplates.data?.some((t) => t.channel === channel)) && (
+            <div className="space-y-1.5 rounded-lg border border-border/70 bg-muted/20 p-3 text-xs">
+              <p className="font-medium text-muted-foreground">
+                Quick-load a bulleted {channel === 'EMAIL' ? 'email' : 'LinkedIn'} starter template:
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {(starterTemplates.data ?? [])
+                  .filter((t) => t.channel === channel)
+                  .map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => {
+                        setIntent(t.intent);
+                        setSubject(t.subject);
+                        setBody(t.body);
+                        setTplName(t.name);
+                        setNotice({ tone: 'ok', text: `Loaded "${t.name}". Edit or click "Save as template" to use with {{variables}}.` });
+                      }}
+                      className="rounded-md border border-border bg-background px-2 py-1 text-[11px] font-medium hover:bg-accent"
+                    >
+                      {t.name}
+                    </button>
+                  ))}
+              </div>
+            </div>
+          )}
+
           <Button className="w-full" onClick={() => void generate()} disabled={aiPending}>
             {aiPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
             {draftMeta ? 'Regenerate draft' : 'Generate draft from my profile'}
@@ -651,7 +684,9 @@ function OutreachContent() {
                     }}>
                     Save template
                   </Button>
-                  <span className="text-muted-foreground">Tip: replace names with {'{{recruiter_first_name}}'}, {'{{company}}'}, {'{{role}}'}.</span>
+                  <span className="text-muted-foreground">
+                    Tip: use {'{{recruiter_first_name}}'}, {'{{company}}'}, {'{{role}}'}, {'{{top_experience}}'}, {'{{top_project}}'}, {'{{top_skills}}'}, {'{{github_url}}'}, {'{{portfolio_url}}'}.
+                  </span>
                 </div>
               )}
               <div className="space-y-1">

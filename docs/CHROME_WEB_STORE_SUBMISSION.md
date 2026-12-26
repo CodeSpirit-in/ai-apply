@@ -10,7 +10,7 @@ npm run package:cws --workspace=@applypilot/extension
 
 This creates:
 - Clean unpacked production build: `apps/extension/dist/` *(zero `.map` files, zero `localhost`, zero `"http://*/*"`, zero `"tabs"` permission)*
-- Ready-to-upload CWS zip archive: `apps/extension/release/jobspirit-extension-v0.1.1.zip` *(with `manifest.json` at the exact root of the zip)*
+- Ready-to-upload CWS zip archive: `apps/extension/release/jobspirit-extension-v0.1.2.zip` *(with `manifest.json` at the exact root of the zip)*
 
 ---
 

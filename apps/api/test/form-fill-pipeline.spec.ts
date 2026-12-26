@@ -247,4 +247,44 @@ describe('form filling with a model', () => {
     expect(filled.mappedValues.k8s).toBe('Yes');
     expect(filled.mappedValues.ghost).toBeUndefined();
   });
+
+  it('batches selectOptionsBatch into one LLM call using resumeData + resumeText and caches repeats while blocking EEO/consent', async () => {
+    const resumeText = 'Cloud: Google Cloud Platform (GKE)\nLanguages: English, Hindi';
+    const parsedData = {
+      ...resumeData,
+      skills: ['Docker', 'Kubernetes', 'GCP'],
+    };
+    const pBatch = new FakeProvider(() => ({
+      selections: {
+        cloud: 'Google Cloud Platform',
+        lang: 'Hindi',
+      },
+    }));
+    const genSpy = jest.spyOn(pBatch, 'generateJson');
+    const { svc } = service(pBatch, {
+      resume: { findFirst: async () => ({ id: 'r1', parsedText: resumeText, parsedData }) },
+    });
+
+    const items = [
+      { id: 'cloud', label: 'Primary Cloud Platform', desiredValue: '', options: ['AWS', 'Azure', 'Google Cloud Platform'] },
+      { id: 'lang', label: 'Preferred Language', desiredValue: '', options: ['French', 'Hindi', 'Spanish'] },
+      { id: 'direct', label: 'Degree', desiredValue: 'B.Tech', options: ['B.Tech', 'M.Tech'] },
+      { id: 'eeo', label: 'Gender', desiredValue: '', options: ['Male', 'Female'] },
+      { id: 'consent', label: 'I agree to the terms and conditions', desiredValue: '', options: ['Yes', 'No'] },
+    ];
+
+    const first = await svc.selectOptionsBatch('u1', { profileId: 'p1', items });
+    expect(first.selectedOptions).toEqual(['Google Cloud Platform', 'Hindi', 'B.Tech', null, null]);
+    expect(genSpy).toHaveBeenCalledTimes(1);
+    const sentPrompt = genSpy.mock.calls[0][0].prompt;
+    expect(sentPrompt).toContain('Google Cloud Platform');
+    expect(sentPrompt).not.toContain('Gender');
+    expect(sentPrompt).not.toContain('terms and conditions');
+
+    // Second identical batch hits cache — zero extra LLM calls.
+    const second = await svc.selectOptionsBatch('u1', { profileId: 'p1', items });
+    expect(second.selectedOptions).toEqual(['Google Cloud Platform', 'Hindi', 'B.Tech', null, null]);
+    expect(second.cachedCount).toBe(2);
+    expect(genSpy).toHaveBeenCalledTimes(1);
+  });
 });

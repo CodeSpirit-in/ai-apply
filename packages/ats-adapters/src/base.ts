@@ -1574,21 +1574,133 @@ function countFilledControls(plans: FieldPlan[], doc: Document): number {
   return count;
 }
 
+const UPLOAD_POPUP_SELECTORS =
+  '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal.show, .modal.in, .swal2-popup, .cdk-overlay-pane, mat-dialog-container, .ant-modal, .MuiDialog-root, [class*="modal-dialog" i], [class*="confirm-dialog" i]';
+
+const UPLOAD_POPUP_CONTEXT =
+  /\b(resume|cv|upload(?:ed|ing)?|attach(?:ed|ment)?|pars(?:e|ed|ing)|autofill|auto[\s-]?fill|pre[\s-]?fill|populat(?:e|ed|ing)|extract(?:ed|ing)?|import(?:ed|ing)?|already\s+(?:added|exists?|selected|uploaded)|skill\s+already|overwrite|replace\s+(?:existing|current|previous|the)\s+(?:data|details|fields|form|information)|file\s+(?:has\s+been\s+|is\s+)?uploaded|information\s+from\s+(?:your\s+)?resume|continue\s+to\s+fill|fields?\s+(?:updated|filled|populated))\b/i;
+
+const UNSAFE_POPUP_CONTEXT =
+  /\b(delete\s+(?:your\s+)?account|withdraw\s+(?:your\s+)?application|logout|log\s*out|sign\s*out|discard\s+(?:changes|draft|application)|submit\s+(?:your\s+)?application|confirm\s+submission|final\s+submit|captcha|verify\s+you\s+are\s+human|i\s+am\s+not\s+a\s+robot|terms\s+(?:and|&)\s+conditions|privacy\s+policy|payment|credit\s*card|subscribe|newsletter)\b/i;
+
+const POPUP_OK_BUTTON =
+  /^(ok|okay|yes|confirm|continue|proceed|done|got\s+it|understood|apply|accept|autofill|auto[\s-]?fill|use\s+(?:this\s+)?resume|parse(?:\s+resume)?|extract|populate|fill\s+(?:the\s+)?form|overwrite|replace(?:\s+(?:data|details|fields|existing|all))?|yes[,\s]+(?:autofill|parse|overwrite|replace|continue|proceed|fill)|ok[,\s]+(?:got\s+it|continue|autofill))$/i;
+
+const POPUP_CANCEL_BUTTON = /^(cancel|no|skip|decline|discard|delete|withdraw|remove|stay|back|never)$/i;
+
+const clickedPopupButtons = new WeakSet<Element>();
+
+function isElementVisibleForPopup(el: Element): boolean {
+  if (el.getAttribute?.('aria-hidden') === 'true') return false;
+  const style = (el.getAttribute?.('style') || '').toLowerCase().replace(/\s+/g, '');
+  if (style.includes('display:none') || style.includes('visibility:hidden')) return false;
+  const maybeCheck = (el as HTMLElement).checkVisibility;
+  if (typeof maybeCheck === 'function') {
+    try {
+      if (!maybeCheck.call(el)) return false;
+    } catch {
+      // Ignore unsupported options/mock environments
+    }
+  }
+  return true;
+}
+
+/**
+ * Clicks safe confirmation buttons ("OK", "Yes", "Continue", "Autofill", "Parse", etc.) on
+ * in-page modals triggered after uploading a resume (Bootstrap, Angular Material/Keka, SweetAlert,
+ * AntD, MUI, ARIA dialogs). Never touches full application form dialogs, destructive actions,
+ * final submit confirmations, consent dialogs, or CAPTCHAs.
+ */
+export function dismissUploadPopups(doc: Document): string[] {
+  const clicked: string[] = [];
+  if (typeof doc.querySelectorAll !== 'function') return clicked;
+  let dialogs: Element[] = [];
+  try {
+    dialogs = Array.from(doc.querySelectorAll(UPLOAD_POPUP_SELECTORS));
+  } catch {
+    return clicked;
+  }
+
+  for (const dialog of dialogs) {
+    if (clicked.length >= 3) break;
+    if (!isElementVisibleForPopup(dialog)) continue;
+    // Skip real multi-field application modals (e.g. LinkedIn Easy Apply).
+    if (typeof dialog.querySelectorAll !== 'function') continue;
+    const formControls = dialog.querySelectorAll('input:not([type="hidden"]):not([type="button"]):not([type="submit"]), textarea, select');
+    if (formControls.length >= 2) continue;
+    if (dialog.querySelectorAll('textarea, select').length >= 1) continue;
+
+    const text = (dialog.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 800);
+    if (!text || !UPLOAD_POPUP_CONTEXT.test(text) || UNSAFE_POPUP_CONTEXT.test(text)) continue;
+
+    const buttons = Array.from(
+      dialog.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a.btn'),
+    ) as HTMLElement[];
+
+    const labelOf = (btn: Element) =>
+      ((btn as HTMLInputElement).value || btn.getAttribute?.('aria-label') || btn.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const usable = buttons.filter((btn) => {
+      if (clickedPopupButtons.has(btn)) return false;
+      if (!isElementVisibleForPopup(btn)) return false;
+      if ((btn as HTMLButtonElement).disabled || btn.getAttribute?.('aria-disabled') === 'true') return false;
+      return true;
+    });
+
+    let target = usable.find((btn) => POPUP_OK_BUTTON.test(labelOf(btn)));
+    if (!target) {
+      const hasCancel = usable.some((btn) => POPUP_CANCEL_BUTTON.test(labelOf(btn)));
+      if (!hasCancel) {
+        target = usable.find((btn) => /^(close|dismiss|ok\b)/i.test(labelOf(btn)));
+      }
+    }
+    if (!target) continue;
+
+    const label = labelOf(target) || 'OK';
+    clickedPopupButtons.add(target);
+    try {
+      simulateRealClick(target);
+    } catch {
+      try {
+        target.click?.();
+      } catch {
+        // Ignore click failures on detached buttons
+      }
+    }
+    clicked.push(label);
+  }
+  return clicked;
+}
+
 /**
  * Waits briefly after uploading a resume so ATS portals (Keka, Workday, Greenhouse, Lever, etc.)
- * can finish their own resume-parser autofill before JobSpirit fills any remaining empty fields.
+ * can show confirmation popups ("OK" / "Autofill from resume?") and finish their own resume-parser
+ * autofill before JobSpirit fills any remaining empty fields.
  */
-async function waitForResumeAutofill(plans: FieldPlan[], doc: Document, initialFilled: number): Promise<void> {
-  if (!doc.defaultView) return;
-  const maxWaitMs = 4000;
-  const noChangeCutoffMs = 1800;
-  const settleMs = 900;
+async function waitForResumeAutofill(
+  plans: FieldPlan[],
+  doc: Document,
+  initialFilled: number,
+): Promise<{ popupsClicked: string[] }> {
+  const popupsClicked: string[] = [];
+  if (!doc.defaultView) return { popupsClicked };
+  const maxWaitMs = 7000;
+  const noChangeCutoffMs = 2200;
+  const settleMs = 1100;
   const start = Date.now();
   let lastCount = initialFilled;
   let lastChangeAt = start;
   let sawParseActivity = false;
 
   while (Date.now() - start < maxWaitMs) {
+    const clickedNow = dismissUploadPopups(doc);
+    if (clickedNow.length > 0) {
+      popupsClicked.push(...clickedNow);
+      lastChangeAt = Date.now();
+      sawParseActivity = true;
+    }
     await new Promise((r) => setTimeout(r, 200));
     const current = countFilledControls(plans, doc);
     if (current > lastCount) {
@@ -1601,6 +1713,7 @@ async function waitForResumeAutofill(plans: FieldPlan[], doc: Document, initialF
     if (sawParseActivity && idleFor >= settleMs) break;
     if (!sawParseActivity && elapsed >= noChangeCutoffMs) break;
   }
+  return { popupsClicked };
 }
 
 export abstract class BaseATSAdapter implements ATSAdapter {
@@ -1826,6 +1939,9 @@ export abstract class BaseATSAdapter implements ATSAdapter {
     doc?: Document,
     onResolveOption?: ResolveOption,
     extraFiles?: ExtraUploadFiles,
+    onResolveOptionsBatch?: (
+      items: Array<{ id: string; label: string; desiredValue: string; options: string[] }>,
+    ) => Promise<Array<string | null>>,
   ): Promise<FillResult> {
     const schema = await this.detectForm(doc);
     const warnings: string[] = [];
@@ -1878,12 +1994,20 @@ export abstract class BaseATSAdapter implements ATSAdapter {
       }
     }
 
+    let uploadedPopupsClicked: string[] = [];
+    if (doc) {
+      // Handle any immediate upload modal even before waiting (and works in headless/mock DOMs too).
+      uploadedPopupsClicked.push(...dismissUploadPopups(doc));
+    }
     if (uploadedResumeFirst && doc && plans.some((p) => p.field.type !== 'file')) {
-      await waitForResumeAutofill(plans, doc, preUploadFilled);
-      // Re-detect & re-plan if the portal's resume parser re-rendered any form inputs.
+      const waitRes = await waitForResumeAutofill(plans, doc, preUploadFilled);
+      uploadedPopupsClicked.push(...waitRes.popupsClicked);
+    }
+    if (doc && (uploadedResumeFirst || uploadedPopupsClicked.length > 0)) {
+      // Re-detect & re-plan if the portal's resume parser or OK popup re-rendered inputs OR revealed new fields.
       const detached = plans.some((p) => p.el && p.el.isConnected === false);
-      if (detached) {
-        const freshSchema = await this.detectForm(doc);
+      const freshSchema = await this.detectForm(doc);
+      if (detached || uploadedPopupsClicked.length > 0 || freshSchema.fields.length > schema.fields.length) {
         plans = this.planFields(freshSchema, profile, answers, doc);
         outcomes.clear();
         for (const plan of plans) {
@@ -1894,9 +2018,34 @@ export abstract class BaseATSAdapter implements ATSAdapter {
         }
       }
     }
+    if (uploadedPopupsClicked.length > 0) {
+      warnings.push(
+        `Clicked "${uploadedPopupsClicked[0]}" on ${uploadedPopupsClicked.length === 1 ? 'an upload confirmation popup' : `${uploadedPopupsClicked.length} upload confirmation popups`}.`,
+      );
+    }
 
     // Phase 1: Plain controls — fill ONLY empty fields; preserve anything filled by the resume parser or user.
-    const allowResumeAsk = Boolean(onResolveOption && resume);
+    const allowResumeAsk = Boolean((onResolveOption || onResolveOptionsBatch) && resume);
+    const resolveAskList = async (
+      list: Array<[FieldPlan, Extract<Outcome, { status: 'ask' }>]>,
+    ): Promise<Array<string | null>> => {
+      if (list.length === 0) return [];
+      if (onResolveOptionsBatch) {
+        const batchRes = await onResolveOptionsBatch(
+          list.map(([{ field }, ask]) => ({
+            id: field.id,
+            label: field.label,
+            desiredValue: ask.known,
+            options: ask.options,
+          })),
+        ).catch(() => null);
+        if (Array.isArray(batchRes) && batchRes.length === list.length) return batchRes;
+      }
+      if (!onResolveOption) return list.map(() => null);
+      return Promise.all(
+        list.map(([{ field }, ask]) => onResolveOption(field.label, ask.known, ask.options).catch(() => null)),
+      );
+    };
     const dropdowns: FieldPlan[] = [];
     for (const plan of plans) {
       const { field, el } = plan;
@@ -1910,11 +2059,9 @@ export abstract class BaseATSAdapter implements ATSAdapter {
     // Phase 2: Custom dropdowns have to be opened one at a time (also keeps existing non-empty values).
     for (const plan of dropdowns) outcomes.set(plan, await fillDropdown(plan, doc!, profile, allowResumeAsk));
 
-    // Phase 3: Known values no option spells out: ask for the closest option, all questions at once.
+    // Phase 3: Known values no option spells out: ask for the closest option in ONE batched call when available.
     const asks = [...outcomes].filter((e): e is [FieldPlan, Extract<Outcome, { status: 'ask' }>] => e[1].status === 'ask');
-    const picks = await Promise.all(
-      asks.map(([{ field }, ask]) => (onResolveOption ? onResolveOption(field.label, ask.known, ask.options).catch(() => null) : null)),
-    );
+    const picks = await resolveAskList(asks);
     for (let i = 0; i < asks.length; i++) {
       const [plan, ask] = asks[i];
       const other = OTHER_IS_TRUE.test(plan.field.semanticKey ?? '') ? ask.options.find((o) => OTHER_OPTION.test(o)) : undefined;
@@ -1922,6 +2069,51 @@ export abstract class BaseATSAdapter implements ATSAdapter {
       if (!choice) outcomes.set(plan, { status: 'missing', reason: 'Could not match your saved value to one of the options.' });
       else if (plan.el && isCustomDropdown(plan.el)) outcomes.set(plan, await fillDropdown({ ...plan, explicit: choice }, doc!, profile));
       else outcomes.set(plan, fillPlain({ ...plan, explicit: choice }, doc, profile));
+    }
+
+    // Phase 2.5: Dismiss any late confirmation popup & do ONE sweep for newly revealed/cascading fields
+    // (e.g., Country -> State -> City, "Yes" radio -> follow-up input, resume parse revealing sections).
+    if (doc) {
+      const latePopups = dismissUploadPopups(doc);
+      if (latePopups.length > 0) {
+        warnings.push(`Clicked "${latePopups[0]}" on a form confirmation popup.`);
+        await nextTask();
+      }
+      const existingIds = new Set(plans.map((p) => p.field.id));
+      const postSchema = await this.detectForm(doc);
+      const revealed = postSchema.fields.filter((f) => f.type !== 'file' && !existingIds.has(f.id));
+      if (revealed.length > 0) {
+        const extraPlans = this.planFields({ ...postSchema, fields: revealed }, profile, answers, doc);
+        const extraDropdowns: FieldPlan[] = [];
+        for (const plan of extraPlans) {
+          const { field, el } = plan;
+          if (field.semanticKey && !isAutofillFieldEnabled(field.semanticKey, profile)) {
+            outcomes.set(plan, { status: 'review', value: '', reason: 'Disabled in Fields to autofill settings.' });
+          } else if (el && isCustomDropdown(el)) {
+            extraDropdowns.push(plan);
+          } else {
+            outcomes.set(plan, fillPlain(plan, doc, profile, allowResumeAsk));
+          }
+        }
+        for (const plan of extraDropdowns) {
+          outcomes.set(plan, await fillDropdown(plan, doc, profile, allowResumeAsk));
+        }
+        const extraAsks = extraPlans
+          .map((p) => [p, outcomes.get(p)] as const)
+          .filter((e): e is [FieldPlan, Extract<Outcome, { status: 'ask' }>] => e[1]?.status === 'ask');
+        if (extraAsks.length > 0) {
+          const extraPicks = await resolveAskList(extraAsks);
+          for (let i = 0; i < extraAsks.length; i++) {
+            const [plan, ask] = extraAsks[i];
+            const other = OTHER_IS_TRUE.test(plan.field.semanticKey ?? '') ? ask.options.find((o) => OTHER_OPTION.test(o)) : undefined;
+            const choice = validateOption(extraPicks[i], ask.options) ?? other;
+            if (!choice) outcomes.set(plan, { status: 'missing', reason: 'No matching profile or resume data for one of the options.' });
+            else if (plan.el && isCustomDropdown(plan.el)) outcomes.set(plan, await fillDropdown({ ...plan, explicit: choice }, doc, profile));
+            else outcomes.set(plan, fillPlain({ ...plan, explicit: choice }, doc, profile));
+          }
+        }
+        plans = [...plans, ...extraPlans];
+      }
     }
 
     // Phase 4: Frameworks can throw a value away again: look once more, retry once (never touch KEPT/parsed values).
@@ -1966,7 +2158,7 @@ export abstract class BaseATSAdapter implements ATSAdapter {
     return {
       platform: this.platform,
       filledCount,
-      totalFields: schema.fields.length,
+      totalFields: plans.length,
       details,
       missingFields,
       warnings,

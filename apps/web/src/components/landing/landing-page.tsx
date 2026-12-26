@@ -6,7 +6,6 @@ import { Download, Menu, Moon, Sun, X } from 'lucide-react';
 import { PLAN_LIMITS } from '@applypilot/config';
 import { BrandMark } from '@/components/brand-logo';
 import { useTheme } from '@/components/providers';
-import { featurePath, type FeatureSlug } from '@/lib/feature-links';
 import { HeroDemo } from './hero-demo';
 import { FeatureArt } from './feature-art';
 import { usePlayOnView } from './motion';
@@ -81,11 +80,6 @@ function Header() {
   );
 }
 
-const HERO_LINKS: Array<[label: string, slug: FeatureSlug]> = [
-  ['AI tailored resumes', 'ai-resume-tailor'],
-  ['ATS score', 'ats-score-checker'],
-];
-
 function Hero() {
   return (
     <SlowScroll hold={0.6}>
@@ -100,11 +94,6 @@ function Hero() {
               JobSpirit finds jobs, tailors your resume to each one and fills the forms. You check and press submit.
             </p>
             <ul className="lp-hero2-chips">
-              {HERO_LINKS.map(([label, slug]) => (
-                <li key={slug}>
-                  <Link href={featurePath(slug)}>{label}</Link>
-                </li>
-              ))}
               <li>
                 <a
                   href={CHROME_WEB_STORE_URL}

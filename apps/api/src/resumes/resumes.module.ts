@@ -45,8 +45,11 @@ import { AIModule, AIService } from '../ai/ai.module';
 import { ResumeParserService, mergeAiResume } from './resume-parser.service';
 import { buildResumeChecklist, generateSuggestions } from './resume-advisor';
 import { careerProfile, normalizeResumeData } from './resume-data';
-import { RESUME_TEMPLATES, type ResumeTemplate, renderResumeDocx, renderResumePdf, resumeToText, toLatin } from './resume-render';
-import { scoreAts } from './ats-score';
+import { RESUME_TEMPLATES, type ResumeTemplate, bulletsOf, renderResumeDocx, renderResumePdf, resumeToText, toLatin } from './resume-render';
+import { normalizeAtsDate, polishBullet, scoreAts } from './ats-score';
+import { buildFactBank } from '../ai/quality/fact-bank';
+import { checkGrounding } from '../ai/quality/grounding';
+import { parseJsonLoose } from '../ai/quality/pipeline';
 import { type TailorResult, tailorResume } from './resume-tailor';
 import { UserCache } from './user-cache';
 import type { ParsedResumeData, TailorQuotaDto } from '@applypilot/shared-types';
@@ -461,7 +464,148 @@ export class ResumesService {
     const [resume, job] = await this.resumeAndJob(userId, id, jobId);
     const data = resume.parsedData as unknown as ParsedResumeData | null;
     if (!data) throw new BadRequestException('Parse this resume first (no structured data yet).');
-    return scoreAts(normalizeResumeData(data), job?.description, job?.title);
+    return scoreAts(normalizeResumeData(data), job?.description, job?.title, resume.parsedText);
+  }
+
+  /** Run the full ATS checker against any pasted job description + optional target title (no saved job needed). */
+  async atsCheck(userId: string, id: string, input: { jobId?: string; jobDescription?: string; targetTitle?: string }) {
+    const [resume, job] = await this.resumeAndJob(userId, id, input.jobId);
+    const data = resume.parsedData as unknown as ParsedResumeData | null;
+    if (!data) throw new BadRequestException('Parse this resume first (no structured data yet).');
+    const jd = input.jobDescription?.trim() || job?.description || undefined;
+    const title = input.targetTitle?.trim() || job?.title || undefined;
+    return scoreAts(normalizeResumeData(data), jd, title, resume.parsedText);
+  }
+
+  /**
+   * One-click ATS auto-fix: standardizes mixed dates and rewrites flagged weak bullets truthfully
+   * (deterministic polish first, optional AI tightening strictly checked via `checkGrounding`).
+   * Only persists changes to `parsedData` / `parsedText` when `apply === true`.
+   */
+  async autoFixAts(
+    userId: string,
+    id: string,
+    input: { jobId?: string; jobDescription?: string; targetTitle?: string; apply?: boolean },
+  ) {
+    const [resume, job] = await this.resumeAndJob(userId, id, input.jobId);
+    const raw = resume.parsedData as unknown as ParsedResumeData | null;
+    if (!raw) throw new BadRequestException('Parse this resume first (no structured data yet).');
+    const original = normalizeResumeData(raw);
+    const jd = input.jobDescription?.trim() || job?.description || undefined;
+    const title = input.targetTitle?.trim() || job?.title || undefined;
+    const beforeReport = scoreAts(original, jd, title, resume.parsedText);
+
+    const updated: ParsedResumeData = JSON.parse(JSON.stringify(original));
+    const changes: Array<{ section: string; label: string; before: string; after: string }> = [];
+    const flaggedSet = new Set(beforeReport.weakBullets.map((b) => b.text.slice(0, 100).toLowerCase()));
+
+    // 1. Standardize mixed experience dates
+    for (const exp of updated.experiences ?? []) {
+      const s2 = normalizeAtsDate(exp.startDate);
+      const e2 = normalizeAtsDate(exp.endDate);
+      if (s2 && exp.startDate && s2 !== exp.startDate) {
+        changes.push({ section: 'Experience', label: `${exp.designation} (start date)`, before: exp.startDate, after: s2 });
+        exp.startDate = s2;
+      }
+      if (e2 && exp.endDate && e2 !== exp.endDate) {
+        changes.push({ section: 'Experience', label: `${exp.designation} (end date)`, before: exp.endDate, after: e2 });
+        exp.endDate = e2;
+      }
+    }
+
+    // 2. Deterministic polish for flagged bullets (and weak openers)
+    const aiTargets: Array<{ key: string; section: 'Experience' | 'Projects'; label: string; index: number; bulletIdx: number; text: string }> = [];
+    const collectPolish = (list: Array<{ description?: string | null; designation?: string; company?: string; title?: string }>, section: 'Experience' | 'Projects') => {
+      list.forEach((item, index) => {
+        const bullets = bulletsOf(item.description);
+        if (!bullets.length) return;
+        const label = section === 'Experience' ? [item.designation, item.company].filter(Boolean).join(', ') || 'Role' : item.title || 'Project';
+        let changedAny = false;
+        const nextBullets = bullets.map((b, bulletIdx) => {
+          const isFlagged = flaggedSet.has(b.slice(0, 100).toLowerCase());
+          const polished = polishBullet(b);
+          if (isFlagged || polished !== b) {
+            if (polished !== b && polished.length >= 12) {
+              changedAny = true;
+              changes.push({ section, label, before: b, after: polished });
+            }
+            if (isFlagged) aiTargets.push({ key: `${section[0]}${index}_${bulletIdx}`, section, label, index, bulletIdx, text: polished || b });
+            return polished.length >= 12 ? polished : b;
+          }
+          return b;
+        });
+        if (changedAny) item.description = nextBullets.join('\n');
+      });
+    };
+    collectPolish(updated.experiences ?? [], 'Experience');
+    collectPolish(updated.projects ?? [], 'Projects');
+
+    // 3. Optional AI sharpening (strictly grounded — zero invented facts or numbers)
+    let aiUsed = false;
+    if (aiTargets.length > 0) {
+      const provider = await this.ai.getProviderForUser(userId);
+      if (provider.isConfigured() && provider.providerName !== 'mock') {
+        const bank = buildFactBank({ resumeData: original, resumeText: resume.parsedText });
+        try {
+          const res = await provider.generateJson({
+            system: 'You tighten resume bullets to pass ATS checks. NEVER invent numbers, employers, tools, or outcomes. Return JSON {"bullets": {"<key>": "<tight bullet>"}}.',
+            prompt: [
+              'Rewrite each bullet to start with a strong past-tense action verb, remove first-person pronouns (I/my/we), and stay under 28 words. Keep every real number and tech name unchanged.',
+              `Bullets: ${JSON.stringify(aiTargets.slice(0, 12).map((t) => ({ key: t.key, text: t.text })))}`,
+            ].join('\n'),
+            maxTokens: 1200,
+            temperature: 0.1,
+            timeoutMs: 15000,
+          });
+          const parsed = parseJsonLoose<{ bullets?: Record<string, unknown> }>(res.data);
+          const map = parsed?.bullets ?? {};
+          for (const t of aiTargets.slice(0, 12)) {
+            const cand = typeof map[t.key] === 'string' ? (map[t.key] as string).replace(/^[-*•]\s*/, '').trim() : '';
+            if (!cand || cand === t.text || cand.length < 15 || cand.length > 260) continue;
+            const g = checkGrounding(cand, bank, { contextText: t.text });
+            if (!g.ok) continue;
+            const targetList = t.section === 'Experience' ? updated.experiences : updated.projects;
+            if (!targetList || !targetList[t.index]) continue;
+            const arr = bulletsOf(targetList[t.index].description);
+            if (arr[t.bulletIdx] != null) {
+              const prev = arr[t.bulletIdx];
+              arr[t.bulletIdx] = cand;
+              targetList[t.index].description = arr.join('\n');
+              const existingIdx = changes.findIndex((c) => c.section === t.section && c.label === t.label && c.after === prev);
+              if (existingIdx >= 0) changes[existingIdx].after = cand;
+              else changes.push({ section: t.section, label: t.label, before: prev, after: cand });
+              aiUsed = true;
+            }
+          }
+        } catch {
+          // Keep deterministic polish results when AI is unavailable.
+        }
+      }
+    }
+
+    const afterReport = scoreAts(updated, jd, title, resume.parsedText);
+    let applied = false;
+    if (input.apply && changes.length > 0) {
+      await this.prisma.resume.update({
+        where: { id: resume.id },
+        data: {
+          parsedData: updated as unknown as Prisma.InputJsonValue,
+          parsedText: resumeToText(updated),
+        },
+      });
+      applied = true;
+    }
+
+    return {
+      changes,
+      aiUsed,
+      applied,
+      ats: {
+        before: beforeReport.score,
+        after: afterReport.score,
+        report: afterReport,
+      },
+    };
   }
 
   /** Loads both at once. A missing resume is reported before a missing or private job. */
@@ -651,6 +795,44 @@ export class ResumesController {
   ats(@CurrentUser() user: AuthenticatedUser, @Param('id', ParseUUIDPipe) id: string, @Query('jobId') jobId?: string) {
     const safe = jobId && UUID_V4_OR_RFC_RE.test(jobId) ? jobId : undefined;
     return this.resumesService.atsScore(user.userId, id, safe);
+  }
+
+  @Post(':id/ats-check')
+  atsCheck(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(
+      new ZodValidationPipe(
+        z.object({
+          jobId: z.string().uuid().optional(),
+          jobDescription: z.string().max(30000).optional(),
+          targetTitle: z.string().max(200).optional(),
+        }),
+      ),
+    )
+    body: { jobId?: string; jobDescription?: string; targetTitle?: string },
+  ) {
+    return this.resumesService.atsCheck(user.userId, id, body);
+  }
+
+  @Throttle({ default: { limit: 15, ttl: 60_000 } })
+  @Post(':id/auto-fix')
+  autoFix(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body(
+      new ZodValidationPipe(
+        z.object({
+          jobId: z.string().uuid().optional(),
+          jobDescription: z.string().max(30000).optional(),
+          targetTitle: z.string().max(200).optional(),
+          apply: z.boolean().optional(),
+        }),
+      ),
+    )
+    body: { jobId?: string; jobDescription?: string; targetTitle?: string; apply?: boolean },
+  ) {
+    return this.resumesService.autoFixAts(user.userId, id, body);
   }
 
   @Throttle({ default: { limit: 20, ttl: 60_000 } })

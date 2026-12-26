@@ -12,6 +12,7 @@ import type {
   UserSummary,
 } from '@applypilot/shared-types';
 import { extensionApi, extensionFetchRaw, getTokens, saveTokens, tokenUserId } from '../lib/api';
+import { withNativeDialogGuard } from '../lib/dialog-guard';
 import { tryUploadGoogleFormFiles } from '../lib/google-forms-upload';
 import {
   delay,
@@ -533,15 +534,22 @@ async function processSingleQueueItem(
         await persistAndBroadcastBatch();
         // Saved details go in at once, while the AI works on the rest. The full pass below keeps what is already
         // filled and is the one that counts, so a problem here is not reported separately.
-        const savedPass = (async () =>
-          sendToTab(tabId, {
-            type: 'AUTOFILL_PAGE',
-            profile: prepared.profile,
-            resume: await readyWithin(resumePayloadPromise, 150),
-            coverLetter: await readyWithin(coverLetterPromise, 150),
-            answers: {},
-            savedOnly: true,
-          }, 120_000))().catch(() => undefined);
+        const savedPass = (async () => {
+          const [resInit, clInit] = await Promise.all([
+            readyWithin(resumePayloadPromise, 150),
+            readyWithin(coverLetterPromise, 150),
+          ]);
+          return withNativeDialogGuard(tabId, () =>
+            sendToTab(tabId, {
+              type: 'AUTOFILL_PAGE',
+              profile: prepared.profile,
+              resume: resInit,
+              coverLetter: clInit,
+              answers: {},
+              savedOnly: true,
+            }, 120_000),
+          );
+        })().catch(() => undefined);
         try {
           const aiRes = await extensionApi<{ mappedValues: Record<string, string> }>('/ai/fill-form', {
             method: 'POST',
@@ -566,13 +574,19 @@ async function processSingleQueueItem(
       batchState.currentStep = `Step ${step}: autofilling fields & attaching resume…`;
       await persistAndBroadcastBatch();
 
-      const fillResp = await sendToTab<{ fillResult?: FillResult; error?: string }>(tab.id, {
-        type: 'AUTOFILL_PAGE',
-        profile: prepared.profile,
-        resume: await resumePayloadPromise,
-        coverLetter: await coverLetterPromise,
-        answers: rollingAnswers,
-      }, 120_000).catch((e) => ({ error: e instanceof Error ? e.message : 'Autofill failed' }) as { fillResult?: FillResult; error?: string });
+      const [resolvedResume, resolvedCoverLetter] = await Promise.all([resumePayloadPromise, coverLetterPromise]);
+      const { result: fillResp, dialogs: handledDialogs } = await withNativeDialogGuard(tab.id, () =>
+        sendToTab<{ fillResult?: FillResult; error?: string }>(tab.id!, {
+          type: 'AUTOFILL_PAGE',
+          profile: prepared.profile,
+          resume: resolvedResume,
+          coverLetter: resolvedCoverLetter,
+          answers: rollingAnswers,
+        }, 120_000),
+      ).catch((e) => ({
+        result: { error: e instanceof Error ? e.message : 'Autofill failed' } as { fillResult?: FillResult; error?: string },
+        dialogs: [],
+      }));
 
       if (fillResp?.error && step === 1) {
         throw new Error(fillResp.error);
@@ -580,6 +594,68 @@ async function processSingleQueueItem(
 
       if (fillResp?.fillResult) {
         let stepFill = fillResp.fillResult;
+        if (handledDialogs.length > 0) {
+          stepFill = {
+            ...stepFill,
+            warnings: [
+              ...stepFill.warnings,
+              ...handledDialogs.map((d) => `Auto-dismissed browser ${d.kind}: "${d.message}"`),
+            ],
+          };
+        }
+        // If uploading the resume or clicking OK on its popup revealed new fields, run one follow-up AI + fill pass.
+        if (
+          stepFill.totalFields > schema.fields.length &&
+          stepFill.details.some((d) => d.status === 'MISSING_DATA')
+        ) {
+          const followInspect = await sendToTab<InspectResponse>(tab.id, {
+            type: 'INSPECT_PAGE',
+            inspectOptions: true,
+            prepare: false,
+          }).catch(() => null);
+          const knownIds = new Set(schema.fields.map((f) => f.id));
+          const newTargetFields = (followInspect?.formSchema?.fields ?? []).filter(
+            (f) =>
+              !knownIds.has(f.id) &&
+              f.type !== 'file' &&
+              f.label &&
+              f.label.trim().length >= 2 &&
+              !/captcha/i.test(`${f.label} ${f.name || ''} ${f.id || ''}`),
+          );
+          if (newTargetFields.length > 0) {
+            const followAi = await extensionApi<{ mappedValues: Record<string, string> }>('/ai/fill-form', {
+              method: 'POST',
+              body: JSON.stringify({
+                profileId: prepared.profile.id,
+                resumeId: prepared.resume?.id || undefined,
+                jobId: item.jobId,
+                fields: newTargetFields,
+                screenText: followInspect?.formSchema?.screenText,
+                jobTitle: followInspect?.jobDetails?.title || item.job?.title,
+                companyName: followInspect?.jobDetails?.companyName || item.job?.companyName,
+                jobDescription: followInspect?.jobDetails?.description || item.job?.description,
+              }),
+            }).catch(() => null);
+            if (followAi?.mappedValues && Object.keys(followAi.mappedValues).length > 0) {
+              Object.assign(rollingAnswers, followAi.mappedValues);
+              const { result: followFillRes } = await withNativeDialogGuard(tab.id, () =>
+                sendToTab<{ fillResult?: FillResult; error?: string }>(tab.id!, {
+                  type: 'AUTOFILL_PAGE',
+                  profile: prepared.profile,
+                  resume: resolvedResume,
+                  coverLetter: resolvedCoverLetter,
+                  answers: rollingAnswers,
+                }, 120_000),
+              ).catch(() => ({ result: null }));
+              if (followFillRes?.fillResult) {
+                stepFill = {
+                  ...followFillRes.fillResult,
+                  warnings: Array.from(new Set([...stepFill.warnings, ...followFillRes.fillResult.warnings])),
+                };
+              }
+            }
+          }
+        }
         if (stepFill.platform === 'GOOGLE_FORMS') {
           const resPayload = await resumePayloadPromise;
           const clPayload = await coverLetterPromise;
@@ -1006,6 +1082,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     )
       .then((data) => sendResponse(data ? { ok: true, data } : { ok: false }))
       .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (message?.type === 'AI_SELECT_OPTIONS_BATCH') {
+    if (!sender.tab) return false;
+    const rawItems = Array.isArray(message.items) ? message.items.slice(0, 40) : [];
+    const safeItems = rawItems.map((it: { id?: unknown; label?: unknown; desiredValue?: unknown; options?: unknown }) => ({
+      id: String(it?.id ?? '').slice(0, 200),
+      label: String(it?.label ?? '').slice(0, 400),
+      desiredValue: String(it?.desiredValue ?? '').slice(0, 400),
+      options: Array.isArray(it?.options)
+        ? it.options.map((o: unknown) => String(o ?? '').slice(0, 300)).slice(0, 200)
+        : [],
+    }));
+    extensionApi<{ selectedOptions: Array<string | null> }>('/ai/select-options', {
+      method: 'POST',
+      body: JSON.stringify({
+        profileId: typeof message.profileId === 'string' ? message.profileId : undefined,
+        resumeId: typeof message.resumeId === 'string' ? message.resumeId : undefined,
+        items: safeItems,
+      }),
+    })
+      .then((res) => sendResponse({ selectedOptions: Array.isArray(res?.selectedOptions) ? res.selectedOptions : safeItems.map(() => null) }))
+      .catch(() => sendResponse({ selectedOptions: safeItems.map(() => null) }));
     return true;
   }
 

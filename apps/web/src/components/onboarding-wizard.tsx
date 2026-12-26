@@ -14,6 +14,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import { CHROME_WEB_STORE_URL } from '@applypilot/config';
 import type { CandidateProfileDto, ResumeDto } from '@applypilot/shared-types';
 import { useAuth } from '@/components/providers';
 import { Badge, Button, Card, Input } from '@/components/ui';
@@ -442,7 +443,16 @@ export function OnboardingWizard({
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3 text-xs">
             <div className="text-muted-foreground">
-              Tip: Pin the <strong>JobSpirit Chrome Extension</strong> on any LinkedIn, Workday, Greenhouse, or Internshala form and click Autofill.
+              Tip: Install &amp; pin the{' '}
+              <a
+                href={CHROME_WEB_STORE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-semibold text-foreground underline underline-offset-2"
+              >
+                JobSpirit Chrome Extension
+              </a>{' '}
+              on any LinkedIn, Workday, Greenhouse, or Internshala form and click Autofill.
             </div>
             <div className="flex gap-2">
               <Link href="/pricing">

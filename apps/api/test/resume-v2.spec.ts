@@ -129,7 +129,7 @@ describe('tailoring v2', () => {
 });
 
 describe('render v2', () => {
-  it('keeps Latin accents, supports 3 templates and trims to fit a page', () => {
+  it('keeps Latin accents, supports templates (including jake) and trims to fit a page', async () => {
     const accented = renderResumePdf({ ...original, fullName: 'José Müller' }).toString('latin1');
     expect(accented).toContain('Jos\\351 M\\374ller');
     const many = {
@@ -145,7 +145,22 @@ describe('render v2', () => {
     const fitted = renderResumePdf(many, { template: 'classic', maxPages: 1 });
     expect(pdfPageCount(fitted)).toBeLessThanOrEqual(pdfPageCount(free));
     expect(pdfPageCount(fitted)).toBe(1);
-    for (const t of ['classic', 'compact', 'modern'] as const) expect(renderResumePdf(original, { template: t }).subarray(0, 5).toString()).toBe('%PDF-');
+    for (const t of ['classic', 'compact', 'modern', 'jake'] as const) expect(renderResumePdf(original, { template: t }).subarray(0, 5).toString()).toBe('%PDF-');
+    // Jake template uses Times-Roman serif and puts Education before Experience (exact jakegut/resume order).
+    const jakePdf = renderResumePdf(
+      {
+        ...original,
+        educations: [{ institution: 'IIT Delhi', degree: 'B.Tech', fieldOfStudy: 'CS', startDate: '2020', endDate: '2024' }],
+      },
+      { template: 'jake' },
+    ).toString('latin1');
+    expect(jakePdf).toContain('/BaseFont /Times-Roman');
+    expect(jakePdf).toContain('/BaseFont /Times-Bold');
+    expect(jakePdf.indexOf('(EDUCATION)')).toBeGreaterThan(-1);
+    expect(jakePdf.indexOf('(EDUCATION)')).toBeLessThan(jakePdf.indexOf('(EXPERIENCE)'));
+    const jakeDocx = await JSZip.loadAsync(await renderResumeDocx(original, { template: 'jake' }));
+    expect(await jakeDocx.file('word/styles.xml')!.async('string')).toContain('Times New Roman');
+    expect(await jakeDocx.file('word/document.xml')!.async('string')).toContain('<w:jc w:val="center"/>');
     // input is not mutated by trimming
     expect(many.experiences[0].description.split('\n').length).toBe(6);
   });
