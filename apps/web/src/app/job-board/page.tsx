@@ -24,6 +24,7 @@ import { QueueResumeModal, type QueueTargetJob } from '@/components/queue-resume
 import { ApplyResumePicker } from '@/components/resume-assistant';
 import { Badge, Button, Card, Input, Skeleton } from '@/components/ui';
 import { JobFilterBar, JobLevelLabel } from '@/components/job-filter-bar';
+import { JobRoleLabel, JobRoleSelect } from '@/components/job-role-select';
 import { appendJobFilter, useJobFilter } from '@/lib/job-filter';
 import { useDebounced } from '@/lib/use-debounced';
 import { apiFetch } from '@/lib/api';
@@ -91,12 +92,13 @@ function JobBoardContent() {
   const [location, setLocation] = useState('');
   const [workMode, setWorkMode] = useState('');
   const [employmentType, setEmploymentType] = useState('');
+  const [roleCategory, setRoleCategory] = useState('');
   const [closingWindow, setClosingWindow] = useState<'ALL' | '3D' | '7D'>('ALL');
   const [sort, setSort] = useState<'newest' | 'popular' | 'closing_soon'>('newest');
   const { filter: jobFilter } = useJobFilter();
   const locationTerm = useDebounced(location.trim());
   // The page number belongs to one set of filters. Changing a filter starts at page 1 without first fetching the old page.
-  const filterKey = JSON.stringify([feed, q, atsPlatform, locationTerm, workMode, employmentType, closingWindow, sort, jobFilter]);
+  const filterKey = JSON.stringify([feed, q, atsPlatform, roleCategory, locationTerm, workMode, employmentType, closingWindow, sort, jobFilter]);
   const [pageOf, setPageOf] = useState({ filterKey, page: 1 });
   const page = pageOf.filterKey === filterKey ? pageOf.page : 1;
   const setPage = (update: (p: number) => number) => setPageOf({ filterKey, page: update(page) });
@@ -118,6 +120,7 @@ function JobBoardContent() {
       feed,
       q,
       atsPlatform,
+      roleCategory,
       locationTerm,
       workMode,
       employmentType,
@@ -136,6 +139,7 @@ function JobBoardContent() {
       if (feed === 'COMMUNITY') params.set('feed', 'COMMUNITY');
       if (q) params.set('q', q);
       if (atsPlatform) params.set('atsPlatform', atsPlatform);
+      if (roleCategory) params.set('roleCategory', roleCategory);
       if (locationTerm) params.set('location', locationTerm);
       if (workMode) params.set('workMode', workMode);
       if (employmentType) params.set('employmentType', employmentType);
@@ -258,13 +262,14 @@ function JobBoardContent() {
   };
 
   const hasFilters = Boolean(
-    q || atsPlatform || location || workMode || employmentType || closingWindow !== 'ALL',
+    q || atsPlatform || roleCategory || location || workMode || employmentType || closingWindow !== 'ALL',
   );
 
   const resetFilters = () => {
     setSearchInput('');
     setQ('');
     setAtsPlatform('');
+    setRoleCategory('');
     setLocation('');
     setWorkMode('');
     setEmploymentType('');
@@ -382,13 +387,13 @@ function JobBoardContent() {
         </div>
 
         {/* Search + Dropdown Filters */}
-        <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-6">
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(16rem,2fr)_repeat(4,minmax(0,1fr))]">
           <form
             onSubmit={(e) => {
               e.preventDefault();
               setQ(searchInput.trim());
             }}
-            className="flex gap-2 lg:col-span-2"
+            className="flex min-w-0 gap-2 sm:col-span-2 xl:col-span-1"
           >
             <div className="relative flex-1">
               <Search className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
@@ -416,6 +421,8 @@ function JobBoardContent() {
               </option>
             ))}
           </select>
+
+          <JobRoleSelect value={roleCategory} onChange={setRoleCategory} />
 
           <Input
             value={location}
@@ -583,6 +590,7 @@ function JobBoardContent() {
 
                   {/* Attributes */}
                   <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    <JobRoleLabel category={job.roleCategory} />
                     {job.location && (
                       <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-1">
                         <MapPin className="h-3 w-3" />

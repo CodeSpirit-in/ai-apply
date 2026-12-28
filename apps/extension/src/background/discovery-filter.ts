@@ -3,13 +3,23 @@
  * their whole front page), so we never trust the site to filter: every listing must itself match the query.
  */
 
-import { type JobFilter, type JobLevelInfo, classifyJobLevel, matchesJobFilter } from '@applypilot/config';
+import {
+  type JobFilter,
+  type JobLevelInfo,
+  classifyJobLevel,
+  getRoleSearchTerms,
+  getRoleSearchVariants,
+  matchesRoleTitle,
+  matchesJobFilter,
+  normalizeCanonicalJobUrl,
+  normalizeJobTitle,
+} from '@applypilot/config';
 
 const STOP = new Set(['a', 'an', 'the', 'and', 'or', 'for', 'in', 'at', 'of', 'to', 'job', 'jobs', 'role', 'roles', 'position', 'positions', 'opening', 'openings', 'hiring', 'work', 'remote', 'wfh']);
 
 /** Level words that make a board's URL search return nothing; they are matched on the listing instead. */
 const LEVEL_GROUPS: Record<string, string[]> = {
-  intern: ['intern', 'interns', 'internship', 'internships', 'trainee', 'apprentice', 'apprenticeship'],
+  intern: ['intern', 'interns', 'internship', 'internships', 'apprentice', 'apprenticeship', 'co op', 'coop', 'working student'],
   fresher: ['fresher', 'freshers', 'graduate', 'entry level', 'entry', 'new grad', 'campus'],
   junior: ['junior', 'jr', 'associate', 'entry level', 'entry'],
   senior: ['senior', 'sr', 'lead', 'staff', 'principal'],
@@ -100,13 +110,20 @@ export function isRelevant(listing: ScrapedListing, query: string): boolean {
   const core = terms.filter((t) => !t.isLevel);
   const levels = terms.filter((t) => t.isLevel);
 
+  const normalizedTitle = normalizeJobTitle(listing.title);
+  const coreQuery = core.map((term) => term.word).join(' ');
+  const aliasHit = core.length > 0 && matchesRoleTitle(
+    normalizedTitle,
+    [...getRoleSearchVariants(query), ...getRoleSearchVariants(coreQuery)],
+    getRoleSearchTerms(coreQuery),
+  );
   const coreHits = core.filter((t) => hasForm(text, t.forms));
   const allowMiss = core.length >= 4 ? 1 : 0;
-  if (core.length && coreHits.length < core.length - allowMiss) return false;
+  if (!aliasHit && core.length && coreHits.length < core.length - allowMiss) return false;
   // At least one role word must be in the title itself, or the whole phrase ("react native") must appear together in
   // the card text (a "Mobile Developer Internship" whose stack tag says React-Native). Scattered words in a long
   // blurb do not count.
-  if (core.length && !core.some((t) => hasForm(title, t.forms))) {
+  if (!aliasHit && core.length && !core.some((t) => hasForm(title, t.forms))) {
     const phrase = core.map((t) => t.word).join(' ');
     if (core.length < 2 || !hasForm(text, [phrase])) return false;
   }
@@ -151,7 +168,7 @@ export function filterListings<T extends ScrapedListing>(listings: T[], query: s
   const kept: T[] = [];
   let dropped = 0;
   for (const l of listings) {
-    const key = `${normalizeText(l.title)}|${normalizeText(l.company)}`;
+    const key = normalizeCanonicalJobUrl(l.url) || `${normalizeText(l.title)}|${normalizeText(l.company)}|${normalizeText(l.location)}`;
     if (seen.has(key)) continue; // same job listed twice
     if (!isRelevant(l, query) || !matchesLocation(l, location)) {
       dropped++;

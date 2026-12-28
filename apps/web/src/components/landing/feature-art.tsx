@@ -162,6 +162,21 @@ const ART: Record<string, ReactNode> = {
       ))}
     </>
   ),
+  versions: (
+    <>
+      <g className="m-rise" style={d(2)}>
+        {page(40, 12)}
+        {bar(48, 22, 24)}
+      </g>
+      <g className="m-rise" style={d(6)}>
+        {page(62, 21)}
+        {bar(70, 32, 30, 'i')}
+        {bar(70, 45, 32)}
+        <rect x="70" y="59" width="50" height="16" rx="8" className="gx" />
+        <text x="95" y="70" className="tg">Default</text>
+      </g>
+    </>
+  ),
   autofill: (
     <>
       <rect x="22" y="10" width="116" height="76" rx="7" className="p" />
@@ -260,6 +275,19 @@ const ART: Record<string, ReactNode> = {
       {tick(106, 51, 9)}
     </>
   ),
+  gmail: (
+    <>
+      <rect x="22" y="24" width="88" height="50" rx="6" className="p" />
+      <path d="M23 29l43 26 43-26" className="s" />
+      <g className="m-rise" style={d(3)}>
+        {page(94, 12, 38, 48)}
+        {bar(101, 23, 23, 'g')}
+        {bar(101, 35, 21)}
+      </g>
+      <circle cx="119" cy="66" r="13" className="g m-pop" style={d(7)} />
+      {tick(112, 66, 10, 'ws')}
+    </>
+  ),
   dashboard: (
     <>
       {[56, 42, 34, 20, 12].map((h, n) => (
@@ -279,6 +307,17 @@ const ART: Record<string, ReactNode> = {
           {bar(56, 21 + n * 30, 44)}
         </g>
       ))}
+    </>
+  ),
+  followups: (
+    <>
+      <rect x="22" y="16" width="78" height="64" rx="7" className="p" />
+      <path d="M22 34h78M42 12v13M80 12v13" className="s" />
+      {bar(34, 45, 38)}
+      {bar(34, 59, 30, 'g m-grow', 4)}
+      <circle cx="107" cy="58" r="22" className="gx m-pop" style={d(6)} />
+      <circle cx="107" cy="58" r="22" className="gs m-pop" style={d(6)} />
+      <path d="M107 46v12l8 5" pathLength={1} className="gs m-draw" style={d(10)} />
     </>
   ),
 };

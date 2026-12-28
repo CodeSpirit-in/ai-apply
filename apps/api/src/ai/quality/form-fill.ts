@@ -21,6 +21,8 @@ import {
   validateOption,
 } from './answer-engine';
 import { checkGrounding } from './grounding';
+import { normalizeQuestion } from './answer-bank';
+import { extractSkills, sameSkill } from './skills';
 import { compactJd } from './jd-brief';
 import { TASK_CONFIG, parseJsonLoose } from './pipeline';
 
@@ -130,8 +132,21 @@ export async function mapFormFields(fields: FormField[], input: FormFillContext,
     else leaveEmpty(f, r.missing ?? 'not in your profile');
   }
   const finish = () => {
+    // Independently drafted answers can repeat across parallel batches. Keep only the first
+    // when two genuinely different prompts received the same paragraph.
+    const answered = new Map<string, string>();
+    for (const { f } of longFields) {
+      const text = out.mappedValues[f.id]?.trim().replace(/\s+/g, ' ').toLowerCase();
+      if (!text || text.length < 60) continue;
+      const question = normalizeQuestion(f.label, input.job?.company);
+      if (answered.has(text) && answered.get(text) !== question) {
+        delete out.mappedValues[f.id];
+        delete out.details[f.id];
+        leaveEmpty(f, 'This draft repeats another answer. Please give a different example.');
+      } else answered.set(text, question);
+    }
     out.missingFields = [...new Set(out.missingFields)];
-    out.needsReview = [...new Set(out.needsReview)];
+    out.needsReview = [...new Set(out.needsReview)].filter((label) => fields.some((f) => f.label === label && out.mappedValues[f.id]));
     return out;
   };
 
@@ -165,17 +180,19 @@ export async function mapFormFields(fields: FormField[], input: FormFillContext,
       let value = validateOption(typeof raw === 'string' ? raw.trim() : null, f.options);
       if (value && type === 'yes_no') {
         const cited = String(evidence[f.id] ?? '').trim();
-        const factProof = ctx.bank.facts.some((x) => x.id === cited);
+        const fact = ctx.bank.facts.find((x) => x.id === cited);
+        const proof = fact ? [fact.title, fact.text, ...fact.skills].join(' ') : cited.toLowerCase() === 'resume' ? ctx.resumeText : null;
         const labelWords = f.label
           .toLowerCase()
           .split(/[^a-z0-9+#.]+/)
           .filter((w) => w.length >= 3 && !/^(are|you|your|have|has|had|ever|with|any|the|and|for|that|this|from|been|can|will|would|did|does|do|work|working|worked|experience|experienced|years?|year|months?|proficient|familiar|knowledge|skill|skills|willing|able|comfortable)$/.test(w));
-        const resumeProof =
-          cited.toLowerCase() === 'resume' &&
-          Boolean(ctx.resumeText?.trim()) &&
-          labelWords.length > 0 &&
-          labelWords.some((w) => ctx.bank.corpus.includes(w));
-        if (!/^\s*(yes|y|true)\b/i.test(value) || (!factProof && !resumeProof)) value = null;
+        const asked = extractSkills(f.label);
+        const shown = extractSkills(proof ?? '');
+        const proofWords = new Set(proof?.toLowerCase().split(/[^a-z0-9+#]+/));
+        const relevant = asked.length
+          ? asked.every((skill) => shown.some((s) => sameSkill(s, skill)))
+          : labelWords.some((w) => proofWords.has(w));
+        if (!/^\s*(yes|y|true)\b/i.test(value) || !relevant || /\b\d+\+?\s*(?:years?|yrs?|months?)\b/i.test(f.label)) value = null;
       } else if (value && !f.options?.length) {
         // Free-text values are checked against the facts as well (numbers, skills, employers).
         const g = checkGrounding(value, ctx.bank, { allowNames: [ctx.job?.company ?? '', ctx.job?.title ?? ''], contextText: ctx.job?.description });
@@ -186,7 +203,11 @@ export async function mapFormFields(fields: FormField[], input: FormFillContext,
         continue;
       }
       const cap = f.maxLength && f.maxLength > 0 ? Math.min(f.maxLength, 500) : 500;
-      out.mappedValues[f.id] = f.options?.length ? value : value.slice(0, cap);
+      if (!f.options?.length && value.length > cap) {
+        leaveEmpty(f, 'Answer exceeds the field limit. Please shorten it.');
+        continue;
+      }
+      out.mappedValues[f.id] = value;
       out.details[f.id] = { type, source: 'llm-map', confidence: 'MEDIUM' };
       if (f.options?.length) out.needsReview.push(f.label);
     }

@@ -74,7 +74,7 @@ function normaliseJobType(employmentType: string | null | undefined, title: stri
   if (INTERN_RE.test(e) || INTERN_RE.test(t)) return 'INTERNSHIP';
   if (/part[- ]?time/.test(e) || /part[- ]?time/.test(t)) return 'PART_TIME';
   if (/contract|freelance|temporary|temp\b|consult/.test(e) || /\b(contract|freelance)\b/.test(t)) return 'CONTRACT';
-  if (/full[- ]?time|permanent|regular|employee/.test(e)) return 'FULL_TIME';
+  if (/full[-_ ]?time|permanent|regular|employee/.test(e) || /\bfull[- ]?time\b/.test(t)) return 'FULL_TIME';
   // The employment field is often empty; the posting text usually says it.
   const head = description.slice(0, 1500).toLowerCase();
   if (/\b(internship|intern)\b/.test(head) && /\b(stipend|duration|months?)\b/.test(head) && /\b(intern|internship)\b/.test(t + ' ' + head.slice(0, 200))) return 'INTERNSHIP';

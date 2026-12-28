@@ -1,5 +1,5 @@
 import { JSDOM } from 'jsdom';
-import { dismissUploadPopups, getAdapterByPlatform } from '@applypilot/ats-adapters';
+import { detectATSAdapter, dismissUploadPopups, getAdapterByPlatform } from '@applypilot/ats-adapters';
 
 function withJsdomGlobals<T>(dom: JSDOM, fn: () => Promise<T>): Promise<T> {
   const keys = ['Event', 'MouseEvent', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLElement'] as const;
@@ -163,5 +163,111 @@ describe('Real DOM ATS adapter integration (jsdom)', () => {
     const ok = await gf.submitApplication('RESTRICTED_AUTOMATION', true, dom.window.document);
     expect(ok.submitted).toBe(true);
     expect(ok.status).toBe('SUBMITTED');
+  });
+
+  it('clicks Apply / Register buttons on custom career pages while ignoring filters and navbar links', async () => {
+    const dom = new JSDOM(`
+      <!doctype html>
+      <html>
+        <body>
+          <header>
+            <button id="nav-apply">Apply</button>
+            <button id="nav-login">Log In</button>
+          </header>
+          <main>
+            <div class="filters">
+              <button id="filter-apply">Apply Filter</button>
+            </div>
+            <h1>Frontend Developer</h1>
+            <button id="btn-register">Register Now →</button>
+          </main>
+        </body>
+      </html>
+    `);
+    const generic = getAdapterByPlatform('GENERIC')!;
+    const clicks: string[] = [];
+    for (const id of ['nav-apply', 'nav-login', 'filter-apply', 'btn-register']) {
+      dom.window.document.getElementById(id)!.addEventListener('click', () => clicks.push(id));
+    }
+
+    const trig = await withJsdomGlobals(dom, async () => generic.triggerApply!(dom.window.document));
+    expect(trig.triggered).toBe(true);
+    expect(clicks).toEqual(['btn-register']);
+
+    // Once modal opens ("Apply for Frontend Developer"), getFormStatus reports ready = true.
+    const modalDom = new JSDOM(`
+      <!doctype html>
+      <html>
+        <body>
+          <div role="dialog">
+            <h2>Apply for Frontend Developer</h2>
+            <input type="text" placeholder="Your Full Name" />
+            <input type="email" placeholder="Email Address" />
+            <input type="tel" placeholder="Contact Number" />
+            <input type="file" />
+          </div>
+        </body>
+      </html>
+    `);
+    expect(generic.getFormStatus!(modalDom.window.document).ready).toBe(true);
+    const detected = await detectATSAdapter('https://agencynetwork.org/careers/7/frontend-developer', modalDom.window.document);
+    expect(detected?.platform).toBe('GENERIC');
+  });
+
+  it('finds Easy Apply on LinkedIn split-pane listings and advances Next inside the modal', async () => {
+    const dom = new JSDOM(`
+      <!doctype html>
+      <html>
+        <body>
+          <div class="search-reusables__filter-bar">
+            <button id="filter-ea" aria-label="Easy Apply filter">Easy Apply</button>
+          </div>
+          <main class="scaffold-layout__main">
+            <div class="scaffold-layout__list">
+              <ul>
+                <li><button id="list-ea">Easy Apply</button></li>
+              </ul>
+            </div>
+            <div class="scaffold-layout__detail">
+              <div class="jobs-details__main-content">
+                <button id="detail-ea" class="jobs-apply-button" aria-label="Easy Apply to Software Engineer at Acme">
+                  <span>Easy Apply</span>
+                </button>
+              </div>
+            </div>
+          </main>
+        </body>
+      </html>
+    `);
+    const li = getAdapterByPlatform('LINKEDIN')!;
+    const clicks: string[] = [];
+    for (const id of ['filter-ea', 'list-ea', 'detail-ea']) {
+      dom.window.document.getElementById(id)!.addEventListener('click', () => clicks.push(id));
+    }
+
+    const trig = await withJsdomGlobals(dom, async () => li.triggerApply!(dom.window.document));
+    expect(trig.triggered).toBe(true);
+    expect(clicks).toEqual(['detail-ea']);
+
+    // Now simulate the Easy Apply modal opening with a data-easy-apply-next-button Next button.
+    const modalDom = new JSDOM(`
+      <!doctype html>
+      <html>
+        <body>
+          <div role="dialog" class="artdeco-modal jobs-easy-apply-modal">
+            <h2>Apply to Acme</h2>
+            <input id="phone" type="tel" />
+            <button id="next-btn" data-easy-apply-next-button aria-label="Continue to next step">Next</button>
+          </div>
+        </body>
+      </html>
+    `);
+    let nextClicks = 0;
+    modalDom.window.document.getElementById('next-btn')!.addEventListener('click', () => {
+      nextClicks += 1;
+    });
+    const nextTrig = await withJsdomGlobals(modalDom, async () => li.triggerNextStep!(modalDom.window.document));
+    expect(nextTrig.triggered).toBe(true);
+    expect(nextClicks).toBe(1);
   });
 });

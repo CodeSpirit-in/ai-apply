@@ -15,6 +15,7 @@ import { judgeText } from './judge';
 import { TASK_CONFIG, parseJsonLoose, runQualityLoop, words } from './pipeline';
 import { writeCoverLetter } from './cover-letter-engine';
 import { compactJd, jobKeywords } from './jd-brief';
+import { extractTechSkills, sameSkill } from './skills';
 
 /** Classification and saved-data answers live in the shared package, so the page can use them without a request. */
 export {
@@ -38,8 +39,10 @@ interface LengthSpec {
 
 export function lengthFor(type: QuestionType, q: QuestionInput): LengthSpec {
   const cap = q.maxLength && q.maxLength > 0 ? q.maxLength : undefined;
-  const short = (q.fieldType || '').toLowerCase() !== 'textarea' && (cap ?? 9999) <= 200;
-  if (short) return { min: 3, max: Math.max(8, Math.floor((cap ?? 200) / 6)), note: 'One or two short sentences.' };
+  if (cap && cap <= 700) {
+    const max = Math.max(1, Math.floor(cap / 6));
+    return { min: Math.min(max, cap <= 200 ? 3 : 15), max, note: 'Answer directly in complete sentences. Keep only the most relevant example.' };
+  }
   switch (type) {
     case 'motivation':
       return { min: 70, max: 150, note: 'About 90-130 words: one specific reason this company/role, then one matching real achievement.' };
@@ -102,7 +105,7 @@ export interface AnswerContext {
   /** Recent answers the user already approved/sent; used to avoid repeating the same opener. */
   recentAnswers?: string[];
   /** Approved answers to similar questions (Answer Bank); adapted, not copied. */
-  similarApproved?: Array<{ question: string; answer: string; companyName?: string | null }>;
+  similarApproved?: Array<{ question: string; answer: string; companyName?: string | null; jobTitle?: string | null }>;
   useJudge?: boolean;
   /** Raw text of the selected resume; used only when it could not be parsed into facts. */
   resumeText?: string | null;
@@ -183,6 +186,7 @@ const jobBlock = (ctx: AnswerContext): string =>
     .join('\n');
 
 const LONG_RULES =
+  'Start with the answer, in first person. Tie the example to the actual work in this posting when relevant. Use short sentences and a paragraph break when moving from the problem to your evidence. Do not repeat the question or the company pitch. ' +
   'RULES: use ONLY the facts above. Never invent employers, tools, numbers, outcomes or team sizes. Never add steps, causes, techniques, features or results that the facts do not state, even plausible ones. If the facts are thin, write a shorter answer instead of padding it. If the facts cannot answer the question, set "answer" to null and explain in "missing".';
 
 function buildLongPrompt(type: QuestionType, q: QuestionInput, ctx: AnswerContext, spec: LengthSpec, critique?: string, previous?: string): string {
@@ -195,7 +199,7 @@ function buildLongPrompt(type: QuestionType, q: QuestionInput, ctx: AnswerContex
     ownWords([type], ctx),
     askedPrivateFacts(q.label, ctx.profile),
     candidateBlock(ctx, [q.label]),
-    ctx.similarApproved?.length
+    type !== 'motivation' && ctx.similarApproved?.length
       ? `PREVIOUSLY APPROVED ANSWERS to similar questions (adapt the substance to THIS job, never copy sentences verbatim):\n${ctx.similarApproved
           .slice(0, 2)
           .map((a, i) => `${i + 1}. Q: ${a.question.slice(0, 200)}\n   A: ${a.answer.slice(0, 900)}`)
@@ -233,7 +237,7 @@ export async function draftTogether(items: Array<{ id: string; q: QuestionInput;
           `(${id}) ${JSON.stringify(sanitizeUntrusted(q.label, 600).text)}`,
           `   Type: ${types[i]}. ${TYPE_GUIDE[types[i]] ?? ''}`,
           `   Length: ${spec.note} Hard limit ${spec.min}-${spec.max} words${q.maxLength ? `, at most ${q.maxLength} characters` : ''}.`,
-          similar?.length ? `   Approved earlier for a similar question (adapt, do not copy): ${JSON.stringify(similar[0].answer.slice(0, 700))}` : '',
+          types[i] !== 'motivation' && similar?.length ? `   Approved earlier for a similar question (adapt, do not copy): ${JSON.stringify(similar[0].answer.slice(0, 700))}` : '',
         ]
           .filter(Boolean)
           .join('\n');
@@ -292,10 +296,7 @@ function writeCache(key: string, result: AnswerResult): void {
   answerCache.set(key, { at: Date.now(), result });
 }
 
-/**
- * An approved answer to the same question can be used as it is: for the same company always, for another company only
- * when the question is not about the company and the text does not name the old one.
- */
+/** A company can be hiring for several unrelated positions at once. */
 function approvedAsIs(type: QuestionType, q: QuestionInput, ctx: AnswerContext): string | null {
   const company = ctx.job?.company?.trim().toLowerCase();
   const asked = normalizeQuestion(q.label, ctx.job?.company);
@@ -303,7 +304,10 @@ function approvedAsIs(type: QuestionType, q: QuestionInput, ctx: AnswerContext):
     if (normalizeQuestion(a.question, a.companyName ?? ctx.job?.company) !== asked) continue;
     if (q.maxLength && a.answer.length > q.maxLength) continue;
     const old = a.companyName?.trim().toLowerCase();
-    if (company && old === company) return a.answer;
+    const title = ctx.job?.title?.trim().toLowerCase();
+    if (a.jobTitle && a.jobTitle.trim().toLowerCase() !== title) continue;
+    if (personalizationIssue(type, q.label, a.answer, ctx)) continue;
+    if (company && old === company && title && a.jobTitle) return a.answer;
     if (type === 'behavioral' || type === 'strengths' || type === 'technical') {
       if (old && !a.answer.toLowerCase().includes(old)) return a.answer;
     }
@@ -314,16 +318,31 @@ function approvedAsIs(type: QuestionType, q: QuestionInput, ctx: AnswerContext):
 /** True when `answerQuestion` can answer without a model call (approved before, or drafted minutes ago). */
 export function hasReadyAnswer(q: QuestionInput, ctx: AnswerContext): boolean {
   const type = classifyQuestion(q);
-  return Boolean(approvedAsIs(type, q, ctx) || (ctx.useCache && readCache(cacheKey(ctx, buildLongPrompt(type, q, ctx, lengthFor(type, q))))));
+  return Boolean(approvedAsIs(type, q, ctx) || (ctx.useCache && readCache(cacheKey(ctx, buildLongPrompt(type, q, ctx, fitLengthToFacts(lengthFor(type, q), ctx.bank))))));
 }
 
-/** A "why us" answer that names neither the company nor anything from its job description fits every company. */
-function ignoresTheJob(type: QuestionType, draft: string, job?: JobContext): boolean {
-  if (type !== 'motivation' || (!job?.company && !job?.description)) return false;
-  const low = draft.toLowerCase();
-  if (job.company && low.includes(job.company.toLowerCase())) return false;
-  const said = new Set(tokenize(draft));
-  return tokenize(compactJd(job.description, 1500)).filter((t) => t.length > 4 && said.has(t)).length < 2;
+/** A company name alone is a weak signal. Look for the work and some candidate evidence. */
+function personalizationIssue(type: QuestionType, label: string, draft: string, ctx: AnswerContext): string | undefined {
+  if (!['motivation', 'technical', 'behavioral'].includes(type)) return;
+  const asked = extractTechSkills(label);
+  const shown = extractTechSkills(draft);
+  if (asked.length && !asked.some((s) => shown.some((k) => sameSkill(k, s)))) {
+    return 'Address the specific technology the question asks about using a verified example, or return null.';
+  }
+  const job = ctx.job;
+  const ignore = new Set([...tokenize(job?.company ?? ''), ...'engineer developer manager senior junior opportunity position excited interested about join apply would want like have help learn grow looking requirements great passion'.split(' ')]);
+  const terms = (s: string) => tokenize(s).filter((word) => !ignore.has(word));
+  const said = new Set(terms(draft));
+  const work = terms(compactJd(job?.description, 1500));
+  const title = terms(job?.title ?? '');
+  if (type === 'motivation' && (work.length || title.length) && ![...work, ...title].some((t) => said.has(t))) {
+    return 'Name a specific task, product, or technology from this posting and explain why it interests you.';
+  }
+  const evidence = [...ctx.bank.facts.map((f) => `${f.title} ${f.text}`), ...ctx.bank.skills, ctx.resumeText ?? '', ctx.profile.preferences?.writing?.aboutMe ?? ''];
+  const skillMatch = shown.some((s) => [...ctx.bank.skills].some((k) => sameSkill(k, s)));
+  if (!skillMatch && !evidence.some((s) => terms(s).some((t) => said.has(t) && !title.includes(t)))) {
+    return 'Connect that work to a real skill, project or result from your profile.';
+  }
 }
 
 /** Public entry: answer one question end to end. */
@@ -386,7 +405,7 @@ export async function answerQuestion(q: QuestionInput, ctx: AnswerContext, first
   let lastScore: number | undefined;
   let tries = 0;
 
-  const own = [ctx.profile.preferences?.writing?.aboutMe, ctx.profile.preferences?.writing?.careerGoal, ...(ctx.similarApproved ?? []).map((a) => a.answer), q.label].filter(Boolean).join(' ');
+  const own = [ctx.profile.preferences?.writing?.aboutMe, ctx.profile.preferences?.writing?.careerGoal, q.label].filter(Boolean).join(' ');
   const honest = (text: string) => removeInvented(text, ctx.bank, { contextText: ctx.job?.description, companyNames: ctx.job?.company ? [ctx.job.company] : [], ownWords: own });
 
   const loop = await runQualityLoop<string | null>({
@@ -399,7 +418,7 @@ export async function answerQuestion(q: QuestionInput, ctx: AnswerContext, first
         const out = await ctx.provider.generateJson({ system: LONG_SYSTEM, prompt: buildLongPrompt(type, q, ctx, spec, critique, previous ?? undefined), ...cfg });
         draft = readDraft(parseJsonLoose<{ answer?: unknown; usedFacts?: unknown }>(out.data));
       }
-      usedFacts = draft.usedFacts;
+      usedFacts = draft.usedFacts.filter((id) => ctx.bank.facts.some((f) => f.id === id));
       return draft.answer;
     },
     evaluate: async (raw) => {
@@ -420,8 +439,8 @@ export async function answerQuestion(q: QuestionInput, ctx: AnswerContext, first
       const style = checkStyle(draft, { bannedPhrases: ctx.profile.preferences?.writing?.bannedPhrases, recentMessages: ctx.recentAnswers, checkRhythm: wc > 60 });
       const styleNote = styleCritique(style);
       if (!style.ok) soft.push(styleNote);
-      const offTopic = ignoresTheJob(type, draft, ctx.job) ? `says nothing about ${ctx.job?.company || 'this job'}; name one specific thing from the job description` : '';
-      if (offTopic) soft.push(offTopic);
+      const offTopic = personalizationIssue(type, q.label, draft, ctx);
+      if (offTopic) hard.push(offTopic);
       let score: number | undefined;
       let judgeNote = '';
       // The judge is a second model call: only worth it when the free checks already found something to improve.
@@ -431,7 +450,7 @@ export async function answerQuestion(q: QuestionInput, ctx: AnswerContext, first
         judgeNote = j?.critique ?? '';
         lastScore = score;
       }
-      const critique = [raw !== draft ? 'Problem: the draft stated steps, causes or results the facts do not; keep to the facts' : '', ...hard.map((h) => `Problem: ${h}`), styleNote, offTopic && `Problem: ${offTopic}`, judgeNote].filter(Boolean).join('. ');
+      const critique = [raw !== draft ? 'Problem: the draft stated steps, causes or results the facts do not; keep to the facts' : '', ...hard.map((h) => `Problem: ${h}`), styleNote, judgeNote].filter(Boolean).join('. ');
       return { hard, soft, critique, score };
     },
   });

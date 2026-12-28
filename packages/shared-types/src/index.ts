@@ -458,6 +458,8 @@ export interface JobDetails {
   employmentType?: string;
   /** Derived from the posting: INTERNSHIP, FULL_TIME, PART_TIME, CONTRACT or UNKNOWN. */
   jobType?: string | null;
+  /** Primary role family derived from the title. */
+  roleCategory?: string | null;
   /** INTERN, FRESHER, JUNIOR, MID, SENIOR or UNKNOWN. */
   careerLevel?: string | null;
   minExperience?: number | null;

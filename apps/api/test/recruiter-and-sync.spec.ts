@@ -613,7 +613,7 @@ describe('Recruiter Auth, Minimum ₹20k Stipend & Multi-ATS Sync (No Internshal
     expect(res.matchedCount).toBe(1);
     expect(res.inBatchDuplicatesRemoved).toBe(1);
     expect(res.jobs[0].title).toBe('AI / ML Engineer Intern');
-    expect(res.jobs[0].syncGroup).toBe('AI / ML Intern');
+    expect(res.jobs[0].syncGroup).toBe('AI & Machine Learning');
   });
 
   it('JobsService.saveScrapedJobs prevents DB duplicates across re-syncs', async () => {

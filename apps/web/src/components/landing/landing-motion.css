@@ -1254,12 +1254,33 @@
   font-size: 15px;
   line-height: 1.5;
 }
+@media (max-width: 359px) {
+  .lp-fg li:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+  .lp-fg li:last-child:nth-child(odd) .lp-gl {
+    aspect-ratio: 5 / 2;
+    padding: 4%;
+  }
+}
+@media (min-width: 360px) and (max-width: 719px) {
+  .lp-fg ul:has(> :nth-child(3):last-child) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    column-gap: 10px;
+  }
+  .lp-fg ul:has(> :nth-child(3):last-child) h4 {
+    font-size: 15px;
+  }
+  .lp-fg ul:has(> :nth-child(3):last-child) li p {
+    font-size: 13.5px;
+  }
+}
 @media (min-width: 720px) {
   .lp-fg ul {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 36px 24px;
   }
-  .lp-fg ul.is-four {
+  .lp-fg ul:has(> :last-child:nth-child(4n)) {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     column-gap: 18px;
   }

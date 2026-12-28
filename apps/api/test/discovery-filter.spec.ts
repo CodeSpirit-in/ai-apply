@@ -27,6 +27,18 @@ describe('discovery relevance filter', () => {
   it('understands common synonyms', () => {
     expect(isRelevant(L('Front-end Developer'), 'frontend dev')).toBe(true);
     expect(isRelevant(L('Machine Learning Engineer'), 'ml engineer')).toBe(true);
+    expect(isRelevant(L('Software Engineer Intern'), 'SWE Intern')).toBe(true);
+    expect(isRelevant(L('DevOps Engineer'), 'SRE')).toBe(true);
+    expect(isRelevant(L('Sales Development Representative'), 'SDR')).toBe(true);
+    expect(isRelevant(L('Product Designer'), 'UX Designer')).toBe(true);
+    expect(isRelevant(L('Enterprise Sales Development Representative'), 'SDR intern')).toBe(false);
+  });
+
+  it('keeps separate requisitions even when their company and title match', () => {
+    const berlin = L('Backend Engineer', '', 'Acme', 'Berlin');
+    const delhi = { ...berlin, url: 'https://x/new-requisition', location: 'Delhi' };
+    const trackingCopy = { ...berlin, url: `${berlin.url}?utm_source=search` };
+    expect(filterListings([berlin, delhi, trackingCopy], 'backend', '').kept).toEqual([berlin, delhi]);
   });
 
   it('dedupes, applies the location, and never drops a remote or unknown-location job', () => {

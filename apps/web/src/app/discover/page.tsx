@@ -9,6 +9,8 @@ import { AppGate } from '@/components/app-gate';
 import { QueueResumeModal, type QueueTargetJob } from '@/components/queue-resume-modal';
 import { Badge, Button, Card, Input, Skeleton } from '@/components/ui';
 import { JobFilterBar, JobLevelLabel } from '@/components/job-filter-bar';
+import { JobRoleLabel, JobRoleSelect } from '@/components/job-role-select';
+import { useAuth } from '@/components/providers';
 import { apiFetch } from '@/lib/api';
 import { safeHref } from '@/lib/safe-url';
 import { appendJobFilter, useJobFilter } from '@/lib/job-filter';
@@ -24,9 +26,11 @@ export default function DiscoverJobsPage() {
 
 function DiscoverJobsContent() {
   const queryClient = useQueryClient();
+  const { user } = useAuth();
   const [search, setSearch] = useState('');
   const searchTerm = useDebounced(search.trim());
   const [sourceFilter, setSourceFilter] = useState('');
+  const [roleCategory, setRoleCategory] = useState('');
   const [importUrl, setImportUrl] = useState('');
   const [boardSource, setBoardSource] = useState<'GREENHOUSE' | 'LEVER' | 'ASHBY'>('GREENHOUSE');
   const [boardToken, setBoardToken] = useState('');
@@ -37,13 +41,14 @@ function DiscoverJobsContent() {
   const [queueModalJobs, setQueueModalJobs] = useState<QueueTargetJob[]>([]);
 
   const { data, isLoading } = useQuery({
-    queryKey: ['jobs', searchTerm, sourceFilter, jobFilter],
+    queryKey: ['jobs', searchTerm, sourceFilter, roleCategory, jobFilter],
     placeholderData: keepPreviousData,
     staleTime: 20_000,
     queryFn: () => {
       const params = new URLSearchParams();
       if (searchTerm) params.set('q', searchTerm);
       if (sourceFilter) params.set('sourceType', sourceFilter);
+      if (roleCategory) params.set('roleCategory', roleCategory);
       appendJobFilter(params, jobFilter);
       return apiFetch<{ items: Array<JobDto & { source?: { sourceType: string } }>; total: number }>(
         `/jobs?${params.toString()}`,
@@ -121,7 +126,7 @@ function DiscoverJobsContent() {
         </div>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className={user?.role === 'ADMIN' ? 'grid gap-4 lg:grid-cols-2' : 'grid gap-4'}>
         <Card className="p-4 space-y-3">
           <h2 className="text-sm font-semibold">Import Job by URL</h2>
           <div className="flex gap-2">
@@ -139,31 +144,33 @@ function DiscoverJobsContent() {
           </div>
         </Card>
 
-        <Card className="p-4 space-y-3">
-          <h2 className="text-sm font-semibold">Sync Public ATS Board</h2>
-          <div className="flex gap-2">
-            <select
-              value={boardSource}
-              onChange={(e) => setBoardSource(e.target.value as 'GREENHOUSE' | 'LEVER' | 'ASHBY')}
-              className="h-10 rounded-lg border border-border bg-background px-3 text-sm"
-            >
-              <option value="GREENHOUSE">Greenhouse</option>
-              <option value="LEVER">Lever</option>
-              <option value="ASHBY">Ashby</option>
-            </select>
-            <Input
-              value={boardToken}
-              onChange={(e) => setBoardToken(e.target.value)}
-              placeholder="Board token (e.g. stripe, vercel)"
-            />
-            <Button
-              onClick={() => syncMutation.mutate()}
-              disabled={!boardToken || syncMutation.isPending}
-            >
-              {syncMutation.isPending ? 'Syncing...' : 'Sync'}
-            </Button>
-          </div>
-        </Card>
+        {user?.role === 'ADMIN' && (
+          <Card className="p-4 space-y-3">
+            <h2 className="text-sm font-semibold">Sync Public ATS Board</h2>
+            <div className="flex flex-wrap gap-2 sm:flex-nowrap">
+              <select
+                value={boardSource}
+                onChange={(e) => setBoardSource(e.target.value as 'GREENHOUSE' | 'LEVER' | 'ASHBY')}
+                className="h-10 rounded-lg border border-border bg-background px-3 text-sm"
+              >
+                <option value="GREENHOUSE">Greenhouse</option>
+                <option value="LEVER">Lever</option>
+                <option value="ASHBY">Ashby</option>
+              </select>
+              <Input
+                value={boardToken}
+                onChange={(e) => setBoardToken(e.target.value)}
+                placeholder="Board token (e.g. stripe, vercel)"
+              />
+              <Button
+                onClick={() => syncMutation.mutate()}
+                disabled={!boardToken || syncMutation.isPending}
+              >
+                {syncMutation.isPending ? 'Syncing...' : 'Sync'}
+              </Button>
+            </div>
+          </Card>
+        )}
       </div>
 
       <Card className="p-4 flex flex-wrap gap-3 items-center">
@@ -186,6 +193,7 @@ function DiscoverJobsContent() {
           <option value="LINKEDIN">LinkedIn</option>
           <option value="MANUAL">Manual</option>
         </select>
+        <JobRoleSelect value={roleCategory} onChange={setRoleCategory} />
         <span className="text-xs text-muted-foreground ml-auto">
           {data?.total ?? 0} jobs indexed
         </span>
@@ -226,7 +234,7 @@ function DiscoverJobsContent() {
         <Skeleton className="h-64 w-full" />
       ) : !data?.items?.length ? (
         <Card className="p-8 text-center text-sm text-muted-foreground">
-          No jobs match your filters yet. Import a job URL or sync a public ATS board above.
+          No jobs match your filters. Try another role category or clear the search.
         </Card>
       ) : (
         <div className="grid gap-4">
@@ -247,6 +255,7 @@ function DiscoverJobsContent() {
                   />
                   <h3 className="font-semibold text-base">{job.title}</h3>
                   <Badge tone="blue">{job.source?.sourceType ?? job.sourcePlatform}</Badge>
+                  <JobRoleLabel category={job.roleCategory} />
                   {job.workMode && <Badge>{job.workMode}</Badge>}
                   <JobLevelLabel job={job} className="text-xs" />
                 </div>

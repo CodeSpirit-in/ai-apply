@@ -15,11 +15,11 @@ import {
 import type { JobDetails } from '@applypilot/shared-types';
 import {
   ADMIN_SYNC_ATS_PLATFORMS,
-  ADMIN_SYNC_ROLE_PRESETS,
   CURATED_ATS_BOARD_TOKENS,
 } from '@applypilot/config';
 import { adminFetch } from '@/lib/admin-api';
 import { ActionButton, Panel, StatusPill } from './ui';
+import { RoleCategoryFilter } from './role-category-filter';
 
 interface BulkSyncResponse {
   platform: string;
@@ -27,6 +27,8 @@ interface BulkSyncResponse {
   boardsSucceeded: number;
   fetchedTotal: number;
   matchedCount: number;
+  totalMatched?: number;
+  roleBreakdown?: Array<{ id: string; label: string; matched: number; included: number }>;
   syncedCount?: number;
   insertedCount?: number;
   duplicateSkippedCount?: number;
@@ -38,11 +40,13 @@ interface BulkSyncResponse {
     company: string;
     fetched: number;
     matched: number;
+    succeeded?: boolean;
   }>;
 }
 
 const SCRAPE_PLATFORMS = [
-  { id: 'ALL_PLATFORMS', label: 'All Live Feeds + ATS Boards Combined' },
+  { id: 'ALL_PLATFORMS', label: 'Curated ATS Boards + Public Feeds' },
+  { id: 'ALL_TOKEN_ATS', label: 'Curated ATS Boards' },
   { id: 'ALL_OPEN_FEEDS', label: 'Open Remote Job Boards (Remotive + Arbeitnow + Jobicy)' },
   { id: 'REMOTIVE', label: 'Remotive Live Remote Jobs API' },
   { id: 'ARBEITNOW', label: 'Arbeitnow Live Job Board API' },
@@ -55,8 +59,62 @@ const SCRAPE_PLATFORMS = [
   { id: 'CUSTOM_CAREER_URL', label: 'Scrape Any Career Page / ATS Board URL' },
 ];
 
+function RoleBreakdown({ data }: { data: BulkSyncResponse }) {
+  if (!data.roleBreakdown?.length) return null;
+  return (
+    <details className="rounded border border-zinc-800 px-3 py-2">
+      <summary className="cursor-pointer text-xs font-medium text-zinc-200">Matches by role category</summary>
+      <dl className="mt-2 grid gap-x-6 gap-y-1.5 text-xs sm:grid-cols-2">
+        {data.roleBreakdown.map((role) => (
+          <div key={role.id} className="flex items-baseline justify-between gap-2">
+            <dt className="text-zinc-300">{role.label}</dt>
+            <dd className="shrink-0 tabular-nums text-zinc-400">
+              {role.included === role.matched ? role.matched : `${role.included} of ${role.matched}`}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  );
+}
+
+function SourceBreakdown({ data }: { data: BulkSyncResponse }) {
+  if (!data.boardBreakdown.length) return null;
+  return (
+    <details className="rounded border border-zinc-800 px-3 py-2">
+      <summary className="cursor-pointer text-xs font-medium text-zinc-200">Source scan results</summary>
+      <div className="mt-2 max-h-56 overflow-auto">
+        <table className="w-full text-left text-[11px]">
+          <thead className="border-b border-zinc-800 text-zinc-400">
+            <tr>
+              <th className="px-2 py-1.5">Source</th>
+              <th className="px-2 py-1.5">Platform</th>
+              <th className="px-2 py-1.5">Fetched</th>
+              <th className="px-2 py-1.5">Matched</th>
+              <th className="px-2 py-1.5">Status</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-zinc-800/60 text-zinc-300">
+            {data.boardBreakdown.map((source) => (
+              <tr key={`${source.platform}-${source.token}`}>
+                <td className="px-2 py-1.5">{source.company}</td>
+                <td className="px-2 py-1.5">{source.platform}</td>
+                <td className="px-2 py-1.5 tabular-nums">{source.fetched}</td>
+                <td className="px-2 py-1.5 tabular-nums">{source.matched}</td>
+                <td className={source.succeeded === false ? 'px-2 py-1.5 text-red-300' : 'px-2 py-1.5 text-zinc-400'}>
+                  {source.succeeded === false ? 'Failed' : 'Scanned'}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  );
+}
+
 export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
-  const [scrapePlatform, setScrapePlatform] = useState('ALL_OPEN_FEEDS');
+  const [scrapePlatform, setScrapePlatform] = useState('ALL_PLATFORMS');
   const [careerUrlInput, setCareerUrlInput] = useState('');
   const [customTokens, setCustomTokens] = useState('');
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
@@ -88,21 +146,12 @@ export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
     ADMIN_SYNC_ATS_PLATFORMS.find((p) => p.platform === syncPlatform) ?? ADMIN_SYNC_ATS_PLATFORMS[0];
 
   const curatedList =
-    scrapePlatform === 'ALL_PLATFORMS'
+    scrapePlatform === 'ALL_PLATFORMS' || scrapePlatform === 'ALL_TOKEN_ATS'
       ? Object.values(CURATED_ATS_BOARD_TOKENS).flat()
       : CURATED_ATS_BOARD_TOKENS[scrapePlatform] || [];
-
-  const toggleCategory = (presetId: string) => {
-    setSelectedCategories((prev) => {
-      const next = prev.includes(presetId)
-        ? prev.filter((id) => id !== presetId)
-        : [...prev, presetId];
-      if (next.length > 0 && employmentType === 'ALL') {
-        setEmploymentType('INTERNSHIP');
-      }
-      return next;
-    });
-  };
+  const acceptsBoardTokens = ADMIN_SYNC_ATS_PLATFORMS.some((source) =>
+    source.platform === scrapePlatform && source.syncMode === 'BOARD_TOKEN',
+  );
 
   const buildPayload = () => {
     const parsedTokens = customTokens
@@ -112,7 +161,7 @@ export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
 
     return {
       platform: scrapePlatform,
-      ...(parsedTokens.length > 0 ? { boardTokens: parsedTokens } : {}),
+      ...(acceptsBoardTokens && parsedTokens.length > 0 ? { boardTokens: parsedTokens } : {}),
       ...(careerUrlInput.trim() ? { careerUrl: careerUrlInput.trim() } : {}),
       ...(selectedCategories.length > 0 ? { categories: selectedCategories } : {}),
       ...(syncGroupInput.trim() ? { syncGroup: syncGroupInput.trim() } : {}),
@@ -132,6 +181,7 @@ export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
     e.preventDefault();
     setBusyMode('preview');
     setNotice(null);
+    setPreviewData(null);
     setSyncBreakdown(null);
     try {
       const res = await adminFetch<BulkSyncResponse>('/admin/jobs/scrape-preview', {
@@ -145,8 +195,10 @@ export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
       });
       setSelectedIndices(allSelected);
       setNotice({
-        tone: 'success',
-        text: `Scraped ${res.fetchedTotal} live job(s) and matched ${res.matchedCount} after filters. Select jobs below and click Sync to Job Board.`,
+        tone: res.boardsSucceeded ? 'success' : 'danger',
+        text: res.boardsSucceeded
+          ? `${res.totalMatched ?? res.matchedCount} matching jobs found. ${res.matchedCount} available to review below.`
+          : 'Every selected source failed to respond. Check the source or retry the scan.',
       });
     } catch (err) {
       setNotice({
@@ -162,6 +214,7 @@ export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
     setBusyMode('sync');
     setNotice(null);
     setPreviewData(null);
+    setSyncBreakdown(null);
     try {
       const res = await adminFetch<BulkSyncResponse>('/admin/jobs/bulk-sync', {
         method: 'POST',
@@ -169,8 +222,10 @@ export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
       });
       setSyncBreakdown(res);
       setNotice({
-        tone: 'success',
-        text: `Scraped ${res.fetchedTotal} and synced ${res.insertedCount ?? res.syncedCount ?? 0} new job(s) (${res.duplicateSkippedCount ?? 0} duplicates skipped automatically)!`,
+        tone: res.boardsSucceeded ? 'success' : 'danger',
+        text: res.boardsSucceeded
+          ? `Added ${res.insertedCount ?? res.syncedCount ?? 0} jobs to the board. ${res.duplicateSkippedCount ?? 0} duplicate listings skipped.`
+          : 'Every selected source failed to respond. Check the source or retry the scan.',
       });
       onSynced?.();
     } catch (err) {
@@ -196,10 +251,7 @@ export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
         '/admin/jobs/sync-scraped',
         {
           method: 'POST',
-          body: JSON.stringify({
-            jobs,
-            ...(syncGroupInput.trim() ? { syncGroup: syncGroupInput.trim() } : {}),
-          }),
+          body: JSON.stringify({ jobs }),
         },
       );
       setNotice({
@@ -292,54 +344,7 @@ export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
         </div>
 
         <form onSubmit={handleScrapePreview} className="space-y-4">
-          {/* Role Category Presets (Software Eng Intern, AI/ML, Mobile App, Data Analyst, Product Analyst, Product Intern) */}
-          <div className="rounded-md border border-zinc-800/90 bg-zinc-950/60 p-3 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11px] font-medium text-zinc-300">
-                Quick Internship / Role Category Filters (multi-select, zero-duplicate sync)
-              </span>
-              <div className="flex items-center gap-2 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedCategories(ADMIN_SYNC_ROLE_PRESETS.map((p) => p.id));
-                    setEmploymentType('INTERNSHIP');
-                  }}
-                  className="text-sky-400 hover:underline"
-                >
-                  Select All Intern Roles
-                </button>
-                {selectedCategories.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setSelectedCategories([])}
-                    className="text-zinc-400 hover:text-white"
-                  >
-                    Clear ({selectedCategories.length})
-                  </button>
-                )}
-              </div>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {ADMIN_SYNC_ROLE_PRESETS.map((preset) => {
-                const active = selectedCategories.includes(preset.id);
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => toggleCategory(preset.id)}
-                    className={
-                      active
-                        ? 'rounded-full border border-emerald-500/60 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition'
-                        : 'rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 transition'
-                    }
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          <RoleCategoryFilter value={selectedCategories} onChange={setSelectedCategories} />
 
           <div className="grid gap-3 md:grid-cols-3">
             <div>
@@ -538,8 +543,9 @@ export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
               <input
                 value={customTokens}
                 onChange={(e) => setCustomTokens(e.target.value)}
-                placeholder="e.g. stripe, figma, linear, postman"
-                className="h-9 w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 text-xs text-zinc-100"
+                disabled={!acceptsBoardTokens || Boolean(careerUrlInput.trim())}
+                placeholder={acceptsBoardTokens ? 'Enter tokens from the selected ATS' : 'Select a specific ATS to enter tokens'}
+                className="h-9 w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 text-xs text-zinc-100 disabled:opacity-50"
               />
             </div>
           </div>
@@ -574,7 +580,7 @@ export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
                   Scraped Total: <strong className="text-white">{previewData.fetchedTotal}</strong>
                 </span>
                 <span className="text-zinc-300">
-                  Matched Filters: <strong className="text-emerald-400">{previewData.matchedCount}</strong>
+                  Matches: <strong className="text-emerald-400">{previewData.totalMatched ?? previewData.matchedCount}</strong>
                 </span>
               </div>
 
@@ -606,6 +612,8 @@ export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
                 </ActionButton>
               </div>
             </div>
+            <RoleBreakdown data={previewData} />
+            <SourceBreakdown data={previewData} />
 
             {previewJobs.length === 0 ? (
               <p className="py-6 text-center text-xs text-zinc-500">
@@ -679,33 +687,11 @@ export function AdminAtsSyncPanel({ onSynced }: { onSynced?: () => void }) {
                 Scraped Total: <strong className="text-white">{syncBreakdown.fetchedTotal}</strong>
               </span>
               <span className="text-zinc-300">
-                Matched & Synced: <strong className="text-emerald-400">{syncBreakdown.syncedCount ?? 0}</strong>
+                Added to Board: <strong className="text-emerald-400">{syncBreakdown.syncedCount ?? 0}</strong>
               </span>
             </div>
-            {syncBreakdown.boardBreakdown.length > 0 && (
-              <div className="max-h-56 overflow-y-auto rounded border border-zinc-800/80">
-                <table className="w-full text-left text-[11px]">
-                  <thead className="border-b border-zinc-800 bg-zinc-900/70 text-zinc-400">
-                    <tr>
-                      <th className="px-3 py-2">Platform</th>
-                      <th className="px-3 py-2">Source</th>
-                      <th className="px-3 py-2">Scraped</th>
-                      <th className="px-3 py-2">Matched</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-800/60">
-                    {syncBreakdown.boardBreakdown.map((b) => (
-                      <tr key={`${b.platform}-${b.token}`}>
-                        <td className="px-3 py-1.5 text-zinc-400">{b.platform}</td>
-                        <td className="px-3 py-1.5 text-zinc-200 font-medium">{b.company}</td>
-                        <td className="px-3 py-1.5 tabular-nums text-zinc-400">{b.fetched}</td>
-                        <td className="px-3 py-1.5 tabular-nums text-emerald-400">{b.matched}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            <RoleBreakdown data={syncBreakdown} />
+            <SourceBreakdown data={syncBreakdown} />
           </div>
         )}
       </Panel>

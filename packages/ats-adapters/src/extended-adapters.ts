@@ -4,7 +4,7 @@ import type {
   JobDetails,
   TriggerActionResult,
 } from '@applypilot/shared-types';
-import { BaseATSAdapter, querySelectorAllDeep, simulateRealClick } from './base';
+import { BaseATSAdapter, findApplyOrRegisterButton, querySelectorAllDeep, simulateRealClick } from './base';
 
 interface ATSPlatformSpec {
   platform: ATSPlatform;
@@ -366,16 +366,20 @@ export class ConfiguredATSAdapter extends BaseATSAdapter {
     }
 
     const root = doc.querySelector('main, article') ?? doc;
-    const applyBtn = Array.from(root.querySelectorAll('button, a')).find((el) => {
-      if (!isExtendedVisible(el) || el.closest('header, nav, [role="search"]')) return false;
-      const txt = el.textContent?.replace(/\s+/g, ' ').trim() || '';
-      const aria = el.getAttribute('aria-label') || '';
-      return (
-        /^(easy apply|apply now|apply for this job|apply to job|quick apply|i'm interested|register & apply|apply)$/i.test(
-          txt,
-        ) || /^(easy apply|apply now|apply for)/i.test(aria)
-      );
-    });
+    const applyBtn =
+      Array.from(root.querySelectorAll('button, a, [role="button"]')).find((el) => {
+        if (!isExtendedVisible(el) || el.closest('header, nav, [role="search"]')) return false;
+        const txt = (el.textContent || '')
+          .replace(/[\u2190-\u21FF\u25B6\u27A1\u2794\u00BB\u203A]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const aria = el.getAttribute('aria-label') || '';
+        return (
+          /^(easy apply|apply now|apply for this job|apply to job|apply online|apply here|quick apply|start application|i'm interested|register\s*&\s*apply|register to apply|register now|register|apply)$/i.test(
+            txt,
+          ) || /^(easy apply|apply now|apply for|register now|register to apply)/i.test(aria)
+        );
+      }) ?? findApplyOrRegisterButton(doc);
     if (!applyBtn) return { triggered: false };
 
     applyBtn.scrollIntoView({ block: 'center' });

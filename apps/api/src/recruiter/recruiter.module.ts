@@ -29,7 +29,7 @@ import { RecruiterGuard } from '../auth/recruiter.guard';
 import { CurrentUser, type AuthenticatedUser } from '../common/current-user.decorator';
 import { ZodValidationPipe } from '../common/zod-validation.pipe';
 import { JobsModule, parseDeadlineDate } from '../jobs/jobs.module';
-import { jobLevelData } from '../jobs/job-filter';
+import { jobClassificationData } from '../jobs/job-filter';
 import { PrismaService } from '../prisma/prisma.module';
 
 const COMMON_SKILL_KEYWORDS = [
@@ -300,7 +300,7 @@ export class RecruiterService {
         description: dto.description.trim(),
         location: dto.location?.trim() || null,
         employmentType: dto.employmentType?.trim() || 'Internship',
-        ...jobLevelData({ title: dto.title, description: dto.description, employmentType: dto.employmentType?.trim() || 'Internship' }),
+        ...jobClassificationData({ title: dto.title.trim(), description: dto.description, employmentType: dto.employmentType?.trim() || 'Internship' }),
         workMode: dto.workMode?.trim() || 'Hybrid',
         salaryMin: dto.salaryMin,
         salaryMax: dto.salaryMax ?? null,
@@ -397,6 +397,14 @@ export class RecruiterService {
         ...(dto.description !== undefined ? { description: dto.description.trim() } : {}),
         ...(dto.location !== undefined ? { location: dto.location } : {}),
         ...(dto.employmentType !== undefined ? { employmentType: dto.employmentType } : {}),
+        ...(dto.title !== undefined || dto.description !== undefined || dto.employmentType !== undefined
+          ? jobClassificationData({
+              title: dto.title?.trim() ?? job.title,
+              description: dto.description?.trim() ?? job.description,
+              employmentType: dto.employmentType === undefined ? job.employmentType : dto.employmentType,
+              metadata: job.metadata,
+            })
+          : {}),
         ...(dto.workMode !== undefined ? { workMode: dto.workMode } : {}),
         ...(dto.salaryMin !== undefined ? { salaryMin: dto.salaryMin } : {}),
         ...(dto.salaryMax !== undefined ? { salaryMax: dto.salaryMax } : {}),

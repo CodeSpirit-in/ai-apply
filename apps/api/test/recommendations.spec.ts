@@ -57,6 +57,13 @@ function setup(jobs: ReturnType<typeof mkJob>[], opts: { applied?: string[]; fee
 }
 
 describe('recommendations()', () => {
+  it('builds the skill list from resumes available to the resolved profile', async () => {
+    const { service, prisma } = setup([]);
+    await service.loadCandidate('u1');
+    expect(prisma.resume.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ userId: 'u1', OR: [{ profileId: 'p1' }, { profileId: null }] }),
+    }));
+  });
   it('scores the whole pool, not just 30 jobs, and never calls the AI provider', async () => {
     const filler = Array.from({ length: 60 }, (_, i) => mkJob(i));
     const best = mkJob(61, { title: 'Software Developer', companyName: 'Best Co', location: 'Pune', description: 'React and Node.js developer role. Required: React, Node.js. '.repeat(8) });

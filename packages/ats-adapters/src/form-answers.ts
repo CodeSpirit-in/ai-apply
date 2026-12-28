@@ -125,6 +125,7 @@ const pick = (options: string[] | undefined, ...preferred: RegExp[]): string | n
 const DECLINE = /prefer not|decline|do(?:es)? not (?:wish|want)|don'?t (?:wish|want)|not to (say|answer|disclose|specify)|rather not|choose not|undisclosed|not specified/i;
 
 export interface StructuredAnswer {
+  ambiguousStudy?: boolean;
   answer: string | null;
   source: 'structured' | 'missing';
   missing?: string;
@@ -282,6 +283,9 @@ const hasSkill = (profile: WorkHistory, skill: string): boolean =>
       profile.experiences?.some((e) => mentions(`${e.designation} ${e.description ?? ''}`, skill)) ||
       profile.projects?.some((p) => mentions(`${p.title} ${p.description ?? ''} ${(p.technologies ?? []).join(' ')}`, skill)),
   );
+
+export const isStudyField = (label: string): boolean =>
+  /\b(branch|stream|speciali[sz]ation|field of study|discipline|major|subject of study|academic subject)\b/i.test(label) && !/\bbank\b/i.test(label);
 
 const SKILL_QUESTION = /\b(?:experience|expertise|proficien\w+|familiar\w*|knowledge|worked|skilled|comfortable|hands[- ]on)\s+(?:with|in|on|of|using)\s+(.+)$|\b(?:do you (?:know|use)|have you (?:used|built with))\s+(.+)$/;
 
@@ -498,17 +502,16 @@ export function resolveStructured(type: QuestionType, q: QuestionInput, profile:
   if ((type === 'identity' || type === 'numeric') && !yesNoOpts) {
     if (
       /\b(degree|qualification|(level of|highest) education|education level)\b/.test(label) &&
-      !/\b(college|university|institution|branch|stream|year|date|month|cgpa|gpa|%)\b/.test(label)
+      !/\b(college|university|institution|branch|stream|major|discipline|speciali[sz]ation|field of study|year|date|month|cgpa|gpa|%)\b/.test(label)
     ) {
       const deg = academics.degree?.trim() || edu?.degree?.trim();
       if (deg) return finishOption(deg, 'degree');
     }
-    if (/\b(branch|stream|speciali[sz]ation|field of study|discipline|major)\b/.test(label)) {
+    if (isStudyField(label)) {
       const branch = academics.branch?.trim() || edu?.fieldOfStudy?.trim();
       const matched = branch ? validateOption(branch, opts) : null;
       if (matched) return found(matched);
-      // A named field that is not in the list: the closest option is a judgement, so leave it to the caller.
-      return branch ? null : missing('branch / field of study');
+      return branch ? { ...missing('No unambiguous match for ' + branch), ambiguousStudy: true } : missing('branch / field of study');
     }
     if (/\b(college|university|institution|institute)\b/.test(label) && !/\b(degree|branch|stream|batch|year|cgpa|gpa|%)\b/.test(label)) {
       if (aboutSchoolRecord.test(label)) return missing(q.label);
@@ -602,6 +605,8 @@ export function resolveStructured(type: QuestionType, q: QuestionInput, profile:
 
 export interface FieldResolution {
   type: QuestionType;
+  /** The saved discipline has no unique equivalent. Resume fallback cannot resolve this. */
+  ambiguousStudy?: boolean;
   /** Ready to put in the field (for dropdowns: exactly one of the options). */
   answer?: string;
   confidence?: 'HIGH' | 'MEDIUM';
@@ -653,6 +658,7 @@ function resolveAny(q: QuestionInput, profile: CandidateProfileDto, opts: Resolv
     if (PERSONAL_ID.test(label) && !/^(your )?(full |complete )?name\b/.test(label)) return { type, missing: q.label };
     if (isThirdPartyField(label)) return { type, missing: q.label };
     const s = resolveStructured(type, q, profile);
+    if (s?.ambiguousStudy) return { type, missing: s.missing, ambiguousStudy: true };
     if (s) return s.answer ? { type, answer: s.answer, confidence: s.confidence ?? 'HIGH' } : { type, missing: s.missing ?? q.label };
     const host = label.match(PROFILE_HOSTS)?.[1].replace(/\s/g, '');
     if (host) {
@@ -676,15 +682,11 @@ function resolveAny(q: QuestionInput, profile: CandidateProfileDto, opts: Resolv
     }
     const matched = validateOption(value, q.options);
     if (matched) return { type, answer: matched, confidence: 'HIGH' };
-    // The closest field of study or source is a judgement a model can make; a country or a yes/no is not.
+    if (key === 'educationFieldOfStudy') return { type, ambiguousStudy: true, missing: 'No unambiguous match for ' + value };
     if (/^(education|highestDegree|defaultSource|skills|currentDesignation)/.test(key)) return { type, needsAi: true, known: value };
     return { type, missing: q.label };
   }
 
-  const branch = /\b(branch|stream|speciali[sz]ation|field of study|discipline|major)\b/.test(label)
-    ? profile.preferences?.academics?.branch || profile.educations?.[0]?.fieldOfStudy || undefined
-    : undefined;
-  if (branch) return { type, needsAi: true, known: branch };
   if (type === 'yes_no' && !EVIDENCE_QUESTION.test(label)) return { type, missing: q.label };
   if (type === 'numeric' || type === 'logistics' || q.fieldType === 'checkbox' || q.fieldType === 'date') return { type, missing: q.label };
   return { type, needsAi: true };

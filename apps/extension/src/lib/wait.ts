@@ -187,7 +187,7 @@ export async function openApplicationForm(
       lastError = res?.error ?? lastError;
       return !freshTab || s.quietMs >= 4000 ? { ready: false, triggered: false, error: lastError } : null;
     },
-    { timeoutMs: freshTab ? 8000 : 4000, signal },
+    { timeoutMs: freshTab ? 8000 : 6000, signal },
   );
   if (!first) return { ready: false, triggered: false, error: lastError };
   if (!first.triggered) return first;

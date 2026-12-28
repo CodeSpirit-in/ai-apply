@@ -32,15 +32,21 @@ export interface BankEntryLite {
   questionType: string;
   answer: string;
   useCount?: number;
+  jobTitle?: string | null;
+  companyName?: string | null;
 }
 
 /** Best matches above the threshold, same question type first. */
-export function findSimilar<T extends BankEntryLite>(entries: T[], question: string, type: string, opts: { company?: string | null; min?: number; limit?: number } = {}): T[] {
+export function findSimilar<T extends BankEntryLite>(entries: T[], question: string, type: string, opts: { company?: string | null; title?: string | null; min?: number; limit?: number } = {}): T[] {
   const norm = normalizeQuestion(question, opts.company);
   const min = opts.min ?? 0.45;
+  const title = opts.title?.trim().toLowerCase();
+  const company = opts.company?.trim().toLowerCase();
   return entries
+    .filter((e) => !title || !e.jobTitle || title === e.jobTitle.trim().toLowerCase())
     .map((e) => ({ e, s: similarity(norm, e.normalizedQuestion) + (e.questionType === type ? 0.1 : 0) + Math.min(0.05, (e.useCount ?? 0) * 0.01) }))
     .filter((x) => x.s >= min)
+    .map(({ e, s }) => ({ e, s: s + (company && company === e.companyName?.trim().toLowerCase() ? 0.1 : 0) + (title && e.jobTitle ? 0.1 : 0) }))
     .sort((a, b) => b.s - a.s)
     .slice(0, opts.limit ?? 2)
     .map((x) => x.e);

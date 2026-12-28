@@ -22,6 +22,7 @@ import {
   querySelectorDeep,
   rememberElement,
   resolveElementLabel,
+  simulateRealClick,
   waitFor,
 } from './base';
 
@@ -35,13 +36,18 @@ function isHtmlElement(el: unknown): el is HTMLElement {
 
 function isElementVisible(el: Element): boolean {
   if (!isHtmlElement(el)) return false;
+  if (el.hasAttribute?.('hidden') || el.getAttribute?.('aria-hidden') === 'true') return false;
   const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
   if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
     return false;
   }
-  const rect = el.getBoundingClientRect?.();
-  if (rect && rect.width === 0 && rect.height === 0 && el.offsetParent === null) {
-    return false;
+  const maybeCheck = el.checkVisibility;
+  if (typeof maybeCheck === 'function') {
+    try {
+      if (!maybeCheck.call(el)) return false;
+    } catch {
+      // Ignore unsupported options/mock environments
+    }
   }
   return true;
 }
@@ -49,7 +55,7 @@ function isElementVisible(el: Element): boolean {
 function findEasyApplyModal(doc: Document): HTMLElement | null {
   const direct = querySelectorDeep(
     doc,
-    '[data-test-modal-id="easy-apply-modal"], .jobs-easy-apply-modal, .artdeco-modal.jobs-easy-apply-modal',
+    '[data-test-modal-id="easy-apply-modal"], .jobs-easy-apply-modal, .artdeco-modal.jobs-easy-apply-modal, [data-test-modal][role="dialog"]',
   );
   if (direct && isHtmlElement(direct) && isElementVisible(direct)) return direct;
 
@@ -59,15 +65,13 @@ function findEasyApplyModal(doc: Document): HTMLElement | null {
   );
   for (const dialog of dialogs) {
     if (!isHtmlElement(dialog) || !isElementVisible(dialog)) continue;
-    const rect = dialog.getBoundingClientRect?.();
-    if (rect && (rect.width < 180 || rect.height < 120)) continue;
 
     const header = dialog.querySelector('h1, h2, h3, .artdeco-modal__header, [class*="header"]')?.textContent?.trim() || '';
     const text = (dialog.textContent || '').replace(/\s+/g, ' ').trim();
-    const hasFormFields = Boolean(dialog.querySelector('input, select, textarea'));
+    const hasFormFields = Boolean(querySelectorAllDeep(dialog, 'input, select, textarea').length);
     const hasEasyApplyControls = Boolean(
       dialog.querySelector(
-        '.jobs-easy-apply-content, button[aria-label*="Continue to next step"], button[aria-label*="Review your application"], button[aria-label*="Submit application"], input[id*="jobs-document-upload"]',
+        '.jobs-easy-apply-content, button[data-easy-apply-next-button], button[aria-label*="Continue to next step" i], button[aria-label*="Review your application" i], button[aria-label*="Submit application" i], input[id*="jobs-document-upload"]',
       ),
     );
     const hasApplyCopy =
@@ -78,6 +82,8 @@ function findEasyApplyModal(doc: Document): HTMLElement | null {
     if (hasEasyApplyControls || hasApplyCopy) {
       return dialog;
     }
+    const rect = dialog.getBoundingClientRect?.();
+    if (rect && (rect.width < 180 || rect.height < 120)) continue;
     if (hasFormFields && !/\b(messaging|search|cookie|try premium|filter)\b/i.test(text.slice(0, 140))) {
       return dialog;
     }
@@ -89,52 +95,95 @@ function findEasyApplyButton(doc: Document): HTMLElement | null {
   const isExcluded = (el: Element): boolean =>
     Boolean(
       el.closest(
-        '.search-reusables__filter-bar, .search-reusables__filter-list, [data-test-reusables-filters], .jobs-search-results-list, .scaffold-layout__list, nav, header',
+        '.search-reusables__filter-bar, .search-reusables__filter-list, [data-test-reusables-filters], .jobs-search-results-list, .scaffold-layout__list, [data-results-list-top-scroll-sentinel], nav, header',
       ) ||
         /searchFilter/i.test(el.getAttribute('id') || '') ||
         /\bfilter\b/i.test(el.getAttribute('aria-label') || '') ||
         el.classList.contains('search-reusables__filter-pill-button'),
     );
 
+  const isDisabled = (el: Element) =>
+    Boolean((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true');
+
+  const isEasyApplyMatch = (el: Element): boolean => {
+    const aria = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const rawTxt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (/\beasy\s*apply\b/i.test(aria)) return true;
+    if (rawTxt.length <= 50 && /\beasy\s*apply\b/i.test(rawTxt)) return true;
+    // LinkedIn SDUI split-pane sometimes renders aria-label="Apply to <role> at <company>" on the top-card button
+    if (
+      /^apply\s+to\s+/i.test(aria) &&
+      (el.hasAttribute('data-live-test-job-apply-button') || el.classList.contains('jobs-apply-button'))
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   const prioritySelectors = [
-    '.jobs-s-apply button[aria-label*="Easy Apply"]',
+    '.jobs-s-apply button[aria-label*="Easy Apply" i]',
     '.jobs-apply-button--top-card button',
-    'button.jobs-apply-button[aria-label*="Easy Apply"]',
+    'button.jobs-apply-button[aria-label*="Easy Apply" i]',
     'button[data-live-test-job-apply-button]',
     'a[data-live-test-job-apply-button]',
-    'a[href*="/apply/"][aria-label*="Easy Apply"]',
-    'a[aria-label*="Easy Apply"]',
+    '[data-sdui-component*="apply" i] button, [data-sdui-component*="apply" i] a',
+    'a[href*="/apply/"][aria-label*="Easy Apply" i]',
+    'a[href*="easyApply" i]',
+    'a[aria-label*="Easy Apply" i]',
     '[data-view-name="job-apply-button"]',
     '.jobs-search__job-details button.jobs-apply-button',
     '.jobs-details__main-content button.jobs-apply-button',
+    '.scaffold-layout__detail button.jobs-apply-button',
     'button.jobs-apply-button',
   ];
 
   for (const sel of prioritySelectors) {
-    const candidates = Array.from(doc.querySelectorAll(sel));
+    const candidates = querySelectorAllDeep(doc, sel);
     for (const c of candidates) {
-      if (!isHtmlElement(c) || isExcluded(c) || !isElementVisible(c)) continue;
-      if ((c as HTMLButtonElement).disabled || c.getAttribute('aria-disabled') === 'true') continue;
-      const text = `${c.getAttribute('aria-label') || ''} ${c.textContent || ''}`.toLowerCase();
-      if (text.includes('easy apply')) return c;
+      if (!isHtmlElement(c) || isExcluded(c) || !isElementVisible(c) || isDisabled(c)) continue;
+      if (isEasyApplyMatch(c)) return c;
     }
   }
 
-  // Fallback across job details / main pane (handles LinkedIn SDUI <button> or <a href> with SVG icon text)
-  const detailContainer =
-    doc.querySelector(
-      '.jobs-search__job-details, .jobs-details__main-content, .job-view-layout, .scaffold-layout__detail, main',
-    ) ?? doc;
-  const allInteractive = Array.from(detailContainer.querySelectorAll('button, a, [role="button"]'));
+  // Split-pane & Shadow DOM fallback: search the right-hand job details pane FIRST, then main/doc.
+  const searchRoots: Array<Element | Document> = [];
+  const detailPane = doc.querySelector(
+    '.jobs-search__job-details, .jobs-details__main-content, .scaffold-layout__detail, .job-view-layout, [class*="job-details" i], [class*="scaffold-layout__detail" i]',
+  );
+  if (detailPane) searchRoots.push(detailPane);
+  const mainEl = doc.querySelector('main');
+  if (mainEl && mainEl !== detailPane) searchRoots.push(mainEl);
+  searchRoots.push(doc);
+
+  for (const root of searchRoots) {
+    const allInteractive = querySelectorAllDeep(root, 'button, a, [role="button"]');
+    const hit = allInteractive.find((btn): btn is HTMLElement => {
+      if (!isHtmlElement(btn) || isExcluded(btn) || !isElementVisible(btn) || isDisabled(btn)) return false;
+      return isEasyApplyMatch(btn);
+    });
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findLinkedInNextButton(modal: HTMLElement): HTMLElement | null {
+  const direct = querySelectorAllDeep(
+    modal,
+    'button[data-easy-apply-next-button], button[aria-label*="Continue to next step" i], button[aria-label*="Review your application" i], button[aria-label*="Next step" i]',
+  ).find((b) => isHtmlElement(b) && isElementVisible(b) && !(b as HTMLButtonElement).disabled && b.getAttribute('aria-disabled') !== 'true');
+  if (direct) return direct as HTMLElement;
+
   return (
-    allInteractive.find((btn): btn is HTMLElement => {
-      if (!isHtmlElement(btn) || isExcluded(btn) || !isElementVisible(btn)) return false;
-      if ((btn as HTMLButtonElement).disabled || btn.getAttribute('aria-disabled') === 'true') return false;
-      const aria = btn.getAttribute('aria-label') || '';
-      const txt = btn.textContent?.replace(/\s+/g, ' ').trim() || '';
-      if (txt.length > 45) return false;
-      return /\beasy apply\b/i.test(aria) || /\beasy apply\b/i.test(txt);
-    }) ?? null
+    (querySelectorAllDeep(modal, 'button, [role="button"]').find((b) => {
+      if (!isHtmlElement(b) || !isElementVisible(b)) return false;
+      if ((b as HTMLButtonElement).disabled || b.getAttribute('aria-disabled') === 'true') return false;
+      const aria = (b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+      const txt = (b.textContent || '').replace(/\s+/g, ' ').trim();
+      return (
+        /^(next|continue|review|continue to next step|review your application)$/i.test(txt) ||
+        /^(continue to next step|review your application|next step|next|review)$/i.test(aria)
+      );
+    }) as HTMLElement | undefined) ?? null
   );
 }
 
@@ -165,6 +214,8 @@ export class LinkedInAdapter extends BaseATSAdapter {
 
   async detect(url: string, doc?: Document): Promise<boolean> {
     const lower = url.toLowerCase();
+    // Never hijack non-LinkedIn websites that happen to have a generic [role="dialog"] application modal!
+    if (!lower.includes('linkedin.com')) return false;
     if (lower.includes('linkedin.com/jobs')) return true;
     if (doc) {
       return Boolean(findEasyApplyModal(doc));
@@ -200,12 +251,10 @@ export class LinkedInAdapter extends BaseATSAdapter {
     if (!doc) return { triggered: false };
     if (findEasyApplyModal(doc)) return { triggered: true };
     const btn = findEasyApplyButton(doc);
-    if (!btn) return { triggered: false, error: 'Easy Apply button not found on page' };
+    if (!btn) return { triggered: false, error: 'Easy Apply button not found on the selected job pane' };
 
-    btn.scrollIntoView({ block: 'center' });
-    btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
-    btn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
-    btn.click();
+    btn.scrollIntoView?.({ block: 'center' });
+    simulateRealClick(btn);
     return { triggered: true };
   }
 
@@ -217,20 +266,11 @@ export class LinkedInAdapter extends BaseATSAdapter {
 
     const modal = findEasyApplyModal(doc);
     if (!modal) return { triggered: false };
-    const nextBtn =
-      (modal.querySelector(
-        'button[aria-label*="Continue to next step"], button[aria-label*="Review your application"]',
-      ) as HTMLElement | null) ||
-      Array.from(modal.querySelectorAll('button')).find((b): b is HTMLButtonElement => {
-        if (!isHtmlElement(b) || !isElementVisible(b)) return false;
-        const txt = b.textContent?.replace(/\s+/g, ' ').trim() || '';
-        return /^(next|continue|review)$/i.test(txt);
-      }) ||
-      null;
+    const nextBtn = findLinkedInNextButton(modal);
     if (!nextBtn) return { triggered: false };
 
-    nextBtn.scrollIntoView({ block: 'center' });
-    nextBtn.click();
+    nextBtn.scrollIntoView?.({ block: 'center' });
+    simulateRealClick(nextBtn);
     return { triggered: true };
   }
 
@@ -241,8 +281,22 @@ export class LinkedInAdapter extends BaseATSAdapter {
     const trigger = this.triggerApply(doc);
     if (!trigger.triggered) return false;
 
-    // Ready once the dialog has its controls; an empty shell that is still loading does not count.
-    await waitFor(doc, () => Boolean(findEasyApplyModal(doc)?.querySelector('input, select, textarea, button[aria-label*="next" i], button[aria-label*="review" i], button[aria-label*="submit" i]')), 3000);
+    const readyCheck = () =>
+      Boolean(
+        findEasyApplyModal(doc)?.querySelector(
+          'input, select, textarea, button[data-easy-apply-next-button], button[aria-label*="next" i], button[aria-label*="review" i], button[aria-label*="submit" i]',
+        ),
+      );
+
+    // First wait for split-pane Easy Apply modal to render; if still closed after ~1.2s, retry clicking inner span.
+    const openedFast = await waitFor(doc, readyCheck, 1200);
+    if (openedFast) return true;
+    const retryBtn = findEasyApplyButton(doc);
+    if (retryBtn && !findEasyApplyModal(doc)) {
+      const inner = retryBtn.querySelector?.('span');
+      simulateRealClick(inner ?? retryBtn);
+    }
+    await waitFor(doc, readyCheck, 3500);
     return Boolean(findEasyApplyModal(doc));
   }
 
@@ -514,24 +568,15 @@ export class LinkedInAdapter extends BaseATSAdapter {
       return { advanced: false, atFinalReview: true };
     }
 
-    const nextBtn =
-      (modal.querySelector(
-        'button[aria-label*="Continue to next step"], button[aria-label*="Review your application"]',
-      ) as HTMLElement | null) ||
-      Array.from(modal.querySelectorAll('button')).find((b): b is HTMLButtonElement => {
-        if (!isHtmlElement(b) || !isElementVisible(b)) return false;
-        const txt = b.textContent?.replace(/\s+/g, ' ').trim() || '';
-        return /^(next|continue|review)$/i.test(txt);
-      }) ||
-      null;
+    const nextBtn = findLinkedInNextButton(modal);
 
     if (!nextBtn) {
       return { advanced: false, atFinalReview: false };
     }
 
     const beforeSig = getModalStepSignature(modal);
-    nextBtn.scrollIntoView({ block: 'center' });
-    nextBtn.click();
+    nextBtn.scrollIntoView?.({ block: 'center' });
+    simulateRealClick(nextBtn);
 
     const result = await waitFor<StepAdvanceResult | null>(
       doc,

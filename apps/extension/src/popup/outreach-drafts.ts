@@ -14,6 +14,7 @@ export interface DraftRequest {
   conversation?: Array<{ from: 'me' | 'them'; text: string }>;
   variant?: 'dm' | 'note';
   maxChars?: number;
+  attachResume?: boolean;
   instant?: boolean;
 }
 

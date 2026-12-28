@@ -1,3 +1,4 @@
+import { JOB_ROLE_CATEGORIES, classifyJobRole } from '@applypilot/config';
 import { extractJdKeywords } from '../src/ai/quality/skills';
 import { jobLevelData } from '../src/jobs/job-filter';
 import { resolveDesignation, resolveExperienceYears, resolveSkills } from '../src/matching/candidate';
@@ -18,9 +19,65 @@ const baseJob = {
 };
 
 describe('role matching', () => {
+  // One target, related listing and distractor for each discovery category.
+  const pairs = [
+    ['Android Developer', 'Android Software Engineer', 'Backend Developer'],
+    ['Cybersecurity Analyst', 'Cyber Security Analyst', 'Financial Analyst'],
+    ['Site Reliability Engineer', 'SRE', 'Account Executive'],
+    ['QA Engineer', 'SDET', 'UX Designer'],
+    ['Embedded Engineer', 'Firmware Engineer', 'Data Engineer'],
+    ['IT Support', 'Help Desk Analyst', 'Data Analyst'],
+    ['ML Engineer', 'Machine Learning Engineer', 'Civil Engineer'],
+    ['Data Scientist', 'Data Science Intern', 'Data Engineer'],
+    ['Data Engineer', 'Data Engineering Intern', 'Data Scientist'],
+    ['Product Analyst', 'Product Analytics', 'Product Manager'],
+    ['UX Designer', 'Product Designer', 'Graphic Designer'],
+    ['Product Manager', 'Product Owner', 'Project Manager'],
+    ['Data Analyst', 'Business Intelligence Analyst', 'Data Engineer'],
+    ['Backend Developer', 'Back-end Engineer', 'Frontend Developer'],
+    ['Sales Executive', 'Sales Development Representative', 'HR Executive'],
+    ['Customer Support', 'Customer Success Manager', 'Finance Manager'],
+    ['Marketing', 'SEO Specialist', 'QA Engineer'],
+    ['Human Resources', 'HR Executive', 'Sales Executive'],
+    ['Finance', 'Financial Analyst', 'Data Analyst'],
+    ['Legal', 'Lawyer', 'Customer Support'],
+    ['Supply Chain', 'Logistics Coordinator', 'Sales Executive'],
+    ['Business Analyst', 'Business Analysis', 'Nurse'],
+    ['Operations', 'Operations Associate', 'Android Engineer'],
+    ['Nurse', 'Registered Nurse', 'Physician'],
+    ['Civil Engineer', 'Civil Site Engineer', 'Electrical Engineer'],
+    ['Teacher', 'Teaching Assistant', 'QA Engineer'],
+  ];
+  it('covers every discovery category with an explicit target', () => {
+    expect(new Set(pairs.map(([t]) => classifyJobRole(t)?.id))).toEqual(new Set(JOB_ROLE_CATEGORIES.map((c) => c.id)));
+  });
+  it.each(pairs)('%s puts %s ahead of %s', (target, good, bad) => {
+    const score = (jobTitle: string) => scoreRole({ targetRoles: [target], jobTitle }).score;
+    expect(score(good)).toBeGreaterThanOrEqual(70);
+    expect(score(bad)).toBeLessThan(60);
+  });
   it('treats SDE, Software Developer and Software Engineer as the same family', () => {
     expect(scoreRole({ jobTitle: 'Software Developer', targetRoles: ['SDE'] }).score).toBeGreaterThanOrEqual(72);
     expect(scoreRole({ jobTitle: 'Graduate Engineer Trainee', targetRoles: ['Software Engineer'] }).score).toBeGreaterThanOrEqual(72);
+  });
+  it.each([
+    ['Backend Developer', 'Back-end Engineer', 'Android Developer'],
+    ['Android Developer', 'Android Software Engineer', 'iOS Developer'],
+    ['Frontend Engineer', 'Front End Developer', 'Backend Developer'],
+    ['Data Scientist', 'Senior Data Scientist', 'Data Engineer'],
+    ['Data Analyst', 'Data Analyst', 'Data Scientist'],
+    ['UX Designer', 'Senior UX Designer', 'Account Manager'],
+    ['HR Executive', 'HR Executive', 'Sales Executive'],
+    ['Nurse', 'Registered Nurse', 'Physician'],
+    ['Electrical Engineer', 'Electrical Engineer', 'Civil Engineer'],
+    ['Java Developer', 'Java Developer', 'Python Developer'],
+    ['Graphic Designer', 'Graphic Designer', 'UX Designer'],
+    ['Software Engineer', 'Software Engineer', 'QA Software Engineer'],
+  ])('prioritises %s over a similar-sounding job', (target, right, wrong) => {
+    const score = (jobTitle: string) => scoreRole({ jobTitle, targetRoles: [target] }).score;
+    expect(score(right)).toBeGreaterThanOrEqual(90);
+    expect(score(wrong)).toBeLessThan(60);
+    expect(scoreRole({ jobTitle: wrong, targetRoles: [target, wrong] }).score).toBe(100);
   });
   it('scores a different field low', () => {
     expect(scoreRole({ jobTitle: 'HR Executive', targetRoles: ['Data Analyst'] }).score).toBeLessThan(30);
@@ -98,6 +155,15 @@ describe('scoreJob', () => {
     const bad = scoreJob({ ...candidate, job: { ...baseJob, title: 'HR Executive', description: 'Recruit and onboard people across the company. '.repeat(10), location: 'Chennai' } });
     expect(good.matchScore).toBeGreaterThan(70);
     expect(bad.matchScore).toBeLessThan(55);
+  });
+
+  it('changes the order for two candidates with identical skills and different targets', () => {
+    const rank = (target: string, title: string) => scoreJob({ ...candidate, preferences: { targetRoles: [target] }, job: { ...baseJob, title } });
+    const a = 'Backend Developer', b = 'Android Developer';
+    expect(rank(a, a).matchScore).toBeGreaterThan(rank(a, b).matchScore);
+    expect(rank(b, b).matchScore).toBeGreaterThan(rank(b, a).matchScore);
+    expect(rank(a, b).matchScore).toBeLessThanOrEqual(45);
+    expect(rank(a, b).reasons).toContainEqual({ tone: 'bad', text: 'Different focus from Backend Developer' });
   });
 
   it('caps a job that misses most must-have skills', () => {

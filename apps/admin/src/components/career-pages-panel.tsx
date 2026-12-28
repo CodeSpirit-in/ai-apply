@@ -14,7 +14,8 @@ import {
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
-import { ADMIN_SYNC_ROLE_PRESETS, INDIA_MNC_FRESHER_INTERN_CAREERS } from '@applypilot/config';
+import { INDIA_MNC_FRESHER_INTERN_CAREERS } from '@applypilot/config';
+import { RoleCategoryFilter } from './role-category-filter';
 import { adminFetch } from '@/lib/admin-api';
 import { ActionButton, Panel, StatusPill, formatRelativeTime } from './ui';
 
@@ -172,18 +173,6 @@ export function AdminCareerPagesPanel({ onSynced }: { onSynced?: () => void }) {
     employmentType: empTypeFilter,
     ...(postedWithinDays ? { postedWithinDays: Number(postedWithinDays) } : {}),
   });
-
-  const toggleCategory = (presetId: string) => {
-    setSelectedCategories((prev) => {
-      const next = prev.includes(presetId)
-        ? prev.filter((c) => c !== presetId)
-        : [...prev, presetId];
-      if (next.length > 0 && empTypeFilter === 'ALL') {
-        setEmpTypeFilter('INTERNSHIP');
-      }
-      return next;
-    });
-  };
 
   // --- SINGLE URL TEST & ADD ---
   const handleTestSingle = async () => {
@@ -614,7 +603,7 @@ export function AdminCareerPagesPanel({ onSynced }: { onSynced?: () => void }) {
         </div>
       </Panel>
 
-      {/* Shared Intern & Date Filters */}
+      {/* Shared role and date filters */}
       <Panel className="p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -623,7 +612,7 @@ export function AdminCareerPagesPanel({ onSynced }: { onSynced?: () => void }) {
               Test, Add &amp; Sync Company Career Pages
             </h2>
             <p className="mt-0.5 text-xs text-zinc-400">
-              Add Career URLs one by one or in bulk, test live extraction before saving, and sync with intern &amp; date filters (zero duplicates · Internshala blocked).
+              Test career URLs before saving them and filter listings by role, employment type, and date.
             </p>
           </div>
           <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-xs">
@@ -652,41 +641,8 @@ export function AdminCareerPagesPanel({ onSynced }: { onSynced?: () => void }) {
           </div>
         </div>
 
-        {/* Role Category Chips + Date Window */}
-        <div className="rounded-md border border-zinc-800/80 bg-zinc-950/60 p-3 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] font-medium text-zinc-300">
-              Sync / Test Filters (applied when testing or syncing Career Pages)
-            </span>
-            {selectedCategories.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setSelectedCategories([])}
-                className="text-[11px] text-zinc-400 hover:text-white"
-              >
-                Clear categories ({selectedCategories.length})
-              </button>
-            )}
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {ADMIN_SYNC_ROLE_PRESETS.map((preset) => {
-              const active = selectedCategories.includes(preset.id);
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => toggleCategory(preset.id)}
-                  className={
-                    active
-                      ? 'rounded-full border border-emerald-500/60 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition'
-                      : 'rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 transition'
-                  }
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
-          </div>
+        <RoleCategoryFilter value={selectedCategories} onChange={setSelectedCategories} />
+        <div className="rounded-md border border-zinc-800/80 bg-zinc-950/60 p-3">
           <div className="grid gap-2.5 sm:grid-cols-5 text-xs">
             <input
               value={keywordFilter}
@@ -707,7 +663,7 @@ export function AdminCareerPagesPanel({ onSynced }: { onSynced?: () => void }) {
               }
               className="h-8 rounded border border-zinc-800 bg-zinc-900 px-2 text-xs text-zinc-100"
             >
-              <option value="ALL">All Role Types</option>
+              <option value="ALL">All Employment Types</option>
               <option value="INTERNSHIP">Internships Only</option>
               <option value="FULL_TIME">Full-Time Only</option>
               <option value="CONTRACT">Contract Only</option>

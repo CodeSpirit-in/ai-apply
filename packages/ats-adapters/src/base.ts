@@ -1158,6 +1158,7 @@ function fillPlain(plan: FieldPlan, doc?: Document, profile?: CandidateProfileDt
     if (current) return { status: 'review', value: current, reason: 'Preselected by the site. Please check it.' };
     const canAsk =
       options.length > 0 &&
+      !r.ambiguousStudy &&
       r.type !== 'eeo' &&
       r.type !== 'consent' &&
       !/captcha/i.test(field.label) &&
@@ -1368,6 +1369,7 @@ async function fillDropdown(plan: FieldPlan, doc: Document, profile: CandidatePr
     // Let AI review & pick the closest valid option for non-EEO fields (using saved value or resume!).
     const canAsk =
       options.length > 0 &&
+      !last.ambiguousStudy &&
       !isSchool &&
       last.type !== 'eeo' &&
       last.type !== 'consent' &&
@@ -1714,6 +1716,143 @@ async function waitForResumeAutofill(
     if (!sawParseActivity && elapsed >= noChangeCutoffMs) break;
   }
   return { popupsClicked };
+}
+
+const APPLY_EXCLUDE_TEXT =
+  /\b(filter|coupon|promo|code|discount|voucher|changes|settings|theme|language|saved|login|log\s*in|sign\s*in|logout|log\s*out|cancel|reset|withdraw|delete|remove|share|bookmark|save\s+job|unsubscribe|newsletter|cookie|consent|privacy)\b/i;
+
+const APPLY_PRIORITY_RE =
+  /^(?:easy\s*apply|apply\s+now|apply\s+for\s+this\s+(?:job|role|position|opening)|apply\s+for\s+.{2,45}|apply\s+to\s+(?:this\s+)?(?:job|role|position)|apply\s+online|apply\s+here|quick\s*apply|start\s+application|submit\s+application|i'?m\s+interested|apply)$/i;
+
+const REGISTER_PRIORITY_RE =
+  /^(?:register\s*&\s*apply|register\s+to\s+apply|register\s+now|register\s+here|register\s+for\s+.{2,40}|enroll\s+now|rsvp\s+now|register)$/i;
+
+function normalizeActionLabel(el: Element): string {
+  const raw =
+    (el as HTMLInputElement).value ||
+    el.textContent ||
+    el.getAttribute?.('aria-label') ||
+    '';
+  return raw
+    .replace(/[\u2190-\u21FF\u25B6\u27A1\u2794\u00BB\u203A]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isActionVisible(el: Element): boolean {
+  if (el.getAttribute?.('aria-hidden') === 'true') return false;
+  if ((el as HTMLButtonElement).disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+  const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+  if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return false;
+  const maybeCheck = (el as HTMLElement).checkVisibility;
+  if (typeof maybeCheck === 'function') {
+    try {
+      if (!maybeCheck.call(el)) return false;
+    } catch {
+      // Ignore mock/unsupported checkVisibility
+    }
+  }
+  return true;
+}
+
+/** Finds an open application modal/dialog containing real form inputs (never search/login/cookie bars). */
+export function findOpenApplicationModal(doc: Document): HTMLElement | null {
+  if (typeof doc.querySelectorAll !== 'function') return null;
+  const modals = querySelectorAllDeep(
+    doc,
+    '[role="dialog"], [aria-modal="true"], dialog[open], .modal.show, .modal.in, .ant-modal, .MuiDialog-root',
+  );
+  for (const modal of modals) {
+    if (!isActionVisible(modal)) continue;
+    const text = (modal.textContent || '').slice(0, 200);
+    if (/\b(cookie|privacy\s+settings|sign\s+in|log\s+in\s+to|try\s+premium|newsletter)\b/i.test(text)) continue;
+    const inputs = querySelectorAllDeep(
+      modal,
+      'input:not([type="hidden"]):not([type="search"]):not([type="submit"]):not([type="button"]):not([type="reset"]), textarea, select',
+    ).filter((el) => !el.closest?.('[role="search"], nav, header'));
+    if (inputs.length >= 2) return modal as HTMLElement;
+  }
+  return null;
+}
+
+/** Shared form-status reader for custom career sites and generic forms (checks open modal first). */
+export function getGenericFormStatus(doc?: Document): FormStatusResult {
+  if (!doc) return { ready: false, stepSignature: 'no-doc' };
+  const modal = findOpenApplicationModal(doc);
+  const scope = modal ?? (doc.querySelector?.('main form, form, main') ?? doc.body);
+  if (!scope) return { ready: false, stepSignature: 'empty' };
+  const controls = querySelectorAllDeep(
+    scope,
+    'input:not([type="hidden"]):not([type="search"]):not([type="submit"]):not([type="button"]):not([type="reset"]), textarea, select, [role="combobox"], button[aria-haspopup="listbox"]',
+  ).filter((el) => {
+    if (el.closest?.('[role="search"], header, nav')) return false;
+    const hint = `${el.getAttribute?.('id') || ''} ${el.getAttribute?.('name') || ''} ${el.getAttribute?.('placeholder') || ''}`;
+    if (/\b(search|keyword|coupon|promo|newsletter)\b/i.test(hint)) return false;
+    return true;
+  });
+  const buttons = querySelectorAllDeep(scope, 'button, input[type="submit"], [role="button"]');
+  const nextBtn = buttons.find((b) => {
+    if (!isActionVisible(b)) return false;
+    const txt = normalizeActionLabel(b);
+    return /^(save\s*(?:&|and)\s*continue|next|continue|proceed|review)$/i.test(txt);
+  });
+  const submitBtn = buttons.find((b) => {
+    if (!isActionVisible(b)) return false;
+    const txt = normalizeActionLabel(b);
+    return /^submit(\s+(?:application|form|details))?$/i.test(txt);
+  });
+  const heading = scope.querySelector?.('h1, h2, h3')?.textContent?.replace(/\s+/g, ' ').trim() || '';
+  const sig = controls.map((c) => c.getAttribute?.('id') || c.getAttribute?.('name') || c.tagName).join('|');
+  // A single search/subscribe box is not an application form; need >=2 controls (or 1 control inside an open modal / with file input).
+  const hasFile = controls.some((c) => (c.getAttribute?.('type') || '').toLowerCase() === 'file');
+  const ready = Boolean(modal) || controls.length >= 2 || (hasFile && controls.length >= 1);
+  return {
+    ready,
+    stepSignature: `${heading}::${sig}`,
+    atFinalReview: Boolean(submitBtn && !nextBtn),
+  };
+}
+
+/**
+ * Finds the best visible Apply / Apply Now / Register / Register Now button on a job/career page
+ * (excluding navbar, search filters, login, cookie banners, coupons, and destructive actions).
+ */
+export function findApplyOrRegisterButton(doc: Document): HTMLElement | null {
+  if (typeof doc.querySelectorAll !== 'function') return null;
+  const scope = doc.querySelector?.('main, article, [role="main"]') ?? doc;
+  const candidates = querySelectorAllDeep(
+    scope,
+    'button, a, [role="button"], input[type="button"], input[type="submit"]',
+  );
+
+  let registerMatch: HTMLElement | null = null;
+  let hrefApplyMatch: HTMLElement | null = null;
+
+  for (const el of candidates) {
+    if (el.closest?.('header, nav, footer, [role="search"], [class*="cookie" i], [class*="filter" i]')) continue;
+    if (!isActionVisible(el)) continue;
+
+    const text = normalizeActionLabel(el);
+    const aria = (el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim();
+    const combined = `${text} ${aria}`.trim();
+    if (!combined || combined.length > 80) continue;
+    if (APPLY_EXCLUDE_TEXT.test(combined)) continue;
+
+    if (APPLY_PRIORITY_RE.test(text) || APPLY_PRIORITY_RE.test(aria)) {
+      return el as HTMLElement;
+    }
+    if (!registerMatch && (REGISTER_PRIORITY_RE.test(text) || REGISTER_PRIORITY_RE.test(aria))) {
+      registerMatch = el as HTMLElement;
+    }
+    if (!hrefApplyMatch && el.tagName?.toLowerCase() === 'a') {
+      const href = el.getAttribute?.('href') || '';
+      if (/\/(?:apply|register|application)\b/i.test(href) && /\b(apply|register|enroll|interested)\b/i.test(combined)) {
+        hrefApplyMatch = el as HTMLElement;
+      }
+    }
+  }
+
+  return registerMatch ?? hrefApplyMatch;
 }
 
 export abstract class BaseATSAdapter implements ATSAdapter {

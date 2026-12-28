@@ -436,6 +436,8 @@ model Job {
   externalJobId      String?            @map("external_job_id")
   companyName        String             @map("company_name")
   title              String
+  searchTitle        String             @default("") @map("search_title")
+  roleCategory       String?            @map("role_category")
   description        String             @db.Text
   location           String?
   employmentType     String?            @map("employment_type")
@@ -486,6 +488,7 @@ model Job {
   @@index([syncGroup, createdAt(sort: Desc)])
   @@index([postedAt(sort: Desc)])
   @@index([atsPlatform, isBoardActive])
+  @@index([roleCategory, isBoardActive])
   @@index([recruiterUserId, createdAt(sort: Desc)])
   @@index([jobType])
   @@index([careerLevel])

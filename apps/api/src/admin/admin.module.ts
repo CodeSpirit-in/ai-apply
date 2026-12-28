@@ -2407,7 +2407,7 @@ export class AdminService {
 
 const careerPageActionSchema = z
   .object({
-    categories: z.array(z.string().min(1).max(60)).max(20).optional(),
+    categories: z.array(z.string().min(1).max(60)).max(40).optional(),
     keyword: z.string().max(180).optional(),
     syncGroup: z.string().max(120).optional(),
     location: z.string().max(180).optional(),

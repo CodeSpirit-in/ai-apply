@@ -8,23 +8,32 @@
 import type { OutreachDraft, OutreachDraftParams } from '../ai-provider';
 import { numberTokens } from './fact-bank';
 import { checkStyle, simplifyWords } from './humanizer';
-import { isPrivateLine } from './outreach-context';
+import { isPrivateLine, voiceForTone } from './outreach-context';
 import { extractSkills, extractTechSkills, sameSkill } from './skills';
 
 export const LINKEDIN_NOTE_MAX = 300;
 export const LINKEDIN_DM_MAX = 900;
-/** Free LinkedIn accounts allow 200 characters in a connection note. */
-const LINKEDIN_NOTE_SAFE = 200;
+export const LINKEDIN_NOTE_DEFAULT = 200;
 
-/** Max body length for a LinkedIn draft: 'note' = connection-request note, default = a real DM. */
-export function linkedinLimit(params: Pick<OutreachDraftParams, 'variant' | 'maxChars'>): number {
-  if (params.maxChars && params.maxChars > 50) return Math.min(params.maxChars, LINKEDIN_DM_MAX);
-  return params.variant === 'note' ? LINKEDIN_NOTE_MAX : LINKEDIN_DM_MAX;
+export function isLinkedInNote(params: Pick<OutreachDraftParams, 'variant' | 'maxChars'>): boolean {
+  // Older clients identified notes by the composer limit alone.
+  return params.variant === 'note' ||
+    (params.variant === undefined && params.maxChars !== undefined && params.maxChars <= LINKEDIN_NOTE_MAX);
 }
 
-function firstName(name?: string | null): string {
-  const clean = (name || '').trim().split(/\s+/)[0] || '';
-  return clean.replace(/[^\p{L}'-]/gu, '');
+export function linkedinLimit(params: Pick<OutreachDraftParams, 'variant' | 'maxChars'>): number {
+  const note = isLinkedInNote(params);
+  if (params.maxChars !== undefined && params.maxChars >= 50) {
+    return Math.min(params.maxChars, note ? LINKEDIN_NOTE_MAX : LINKEDIN_DM_MAX);
+  }
+  return note ? LINKEDIN_NOTE_DEFAULT : LINKEDIN_DM_MAX;
+}
+
+export function linkedinFirstName(name?: string | null): string {
+  const value = name?.trim() || '';
+  if (/^(?:linkedin member|recruiter|unknown)$/i.test(value)) return '';
+  const first = value.split(/\s+/).find((part) => !/^(?:mr|mrs|ms|mx|miss|dr|prof)\.?$/i.test(part))?.replace(/[.,]$/, '');
+  return first && /^\p{L}[\p{L}\p{M}'’-]*$/u.test(first) ? first : '';
 }
 
 const STOP = new Set(['the', 'and', 'for', 'with', 'you', 'our', 'are', 'will', 'have', 'this', 'that', 'from', 'your', 'role', 'work', 'team']);
@@ -57,6 +66,7 @@ const pointsOf = (detail: string): string[] =>
 /** Pick profile + resume facts that are safe to cite (never invents anything), ranked by relevance to role/JD. */
 export function pickOutreachFacts(params: OutreachDraftParams): {
   skills: string[];
+  relevantSkills: string[];
   highlight: string | null;
   headline: string;
   experiences: OutreachFact[];
@@ -153,7 +163,7 @@ export function pickOutreachFacts(params: OutreachDraftParams): {
 
   const top = experiences[0];
   const headline = profile.currentDesignation || experiences.find((e) => e.current)?.role || '';
-  return { skills, highlight: top?.title || null, headline, experiences, projects };
+  return { skills, relevantSkills, highlight: top?.title || null, headline, experiences, projects };
 }
 
 function withArticle(phrase: string): string {
@@ -238,7 +248,7 @@ function experienceLines(e: OutreachFact, style: 'short' | 'full'): string[] {
     for (const t of shorter(c.text)) {
       if (style === 'short') {
         if (!c.verb) continue;
-        out.push(e.company ? `At ${e.company} I ${t}.` : `As ${withArticle(e.role)} I ${t}.`);
+        out.push(e.company ? `At ${e.company}, I ${t}.` : `As ${withArticle(e.role)}, I ${t}.`);
       } else {
         const lead = `I ${e.current ? 'work' : 'worked'} as ${e.role ? withArticle(e.role) : 'part of the team'}${e.company ? ` at ${e.company}` : ''}`;
         out.push(c.verb ? `${lead}, where I ${t}.` : `${lead}. My work there covered ${t}.`);
@@ -289,7 +299,7 @@ function openerFor(params: OutreachDraftParams): string {
   const { target, specific } = describeTarget(params);
   switch (params.intent) {
     case 'REFERRAL':
-      return `${specific ? "I'm applying for" : "I'm looking for"} ${target} and wanted to ask if you would be open to referring me.`;
+      return `I'm interested in ${target}.`;
     case 'FOLLOW_UP':
       return `I'm following up on my earlier message about ${target}.`;
     case 'THANK_YOU':
@@ -317,11 +327,11 @@ function askFor(params: OutreachDraftParams): string {
   const { specific } = describeTarget(params);
   const banned = params.profile.preferences?.writing?.bannedPhrases;
   const cold = specific
-    ? ['Could I share my resume, or get a pointer to the right person for this role?', 'Who is the best person to speak to about this role?']
-    : ['Is your team hiring for this, or is there someone else I should contact?', 'Who is the best person to speak to about this?'];
+    ? ['Would you be open to a short call about the role?', 'Who handles hiring for this role?']
+    : ['Is your team hiring for this kind of work?', 'Who handles hiring on your team?'];
   switch (params.intent) {
     case 'REFERRAL':
-      return pickAllowed(['I can send two lines you could forward. No problem at all if not.', 'I can send a short blurb to forward.'], banned);
+      return pickAllowed(['Would you feel comfortable referring me?', 'Could I ask for a referral?'], banned);
     case 'FOLLOW_UP':
       return pickAllowed(['Is there anything else I can send that would help?', 'Can I send anything else?'], banned);
     case 'THANK_YOU':
@@ -329,7 +339,7 @@ function askFor(params: OutreachDraftParams): string {
     case 'REPLY':
       return pickAllowed(['I can share my resume or anything else you need.', 'Tell me what else you need from me.'], banned);
     default:
-      return pickAllowed(params.tone === 'friendly' && specific ? ['Could I send you my resume, or is there someone better to talk to about this role?', ...cold] : cold, banned);
+      return pickAllowed(cold, banned);
   }
 }
 
@@ -342,73 +352,117 @@ function rankEvidence(experiences: OutreachFact[], projects: OutreachFact[]): { 
   return { exp, projects: related.length ? related : projects, projectFirst: Boolean(exp && bestProject && bestProject.score > exp.score * 1.5) };
 }
 
+function buildLinkedInDraft(
+  params: OutreachDraftParams,
+  { skills, headline, experiences, projects: allProjects }: ReturnType<typeof pickOutreachFacts>,
+): OutreachDraft {
+  const limit = linkedinLimit(params);
+  const note = isLinkedInNote(params);
+  const intent = params.intent ?? 'COLD';
+  const first = linkedinFirstName(params.recruiterName);
+  const hello = first ? `Hi ${first},` : 'Hi,';
+  const signature = note ? '' : linkedinFirstName(params.profile.fullName);
+  const { target, short, specific } = describeTarget(params);
+  const banned = params.profile.preferences?.writing?.bannedPhrases;
+  const voice = voiceForTone(params.profile.preferences?.writing?.voice, params.tone);
+  const warm = voice === 'friendly' || voice === 'warm-concise';
+  const { exp, projects, projectFirst } = rankEvidence(experiences, allProjects);
+  const work = exp ? experienceLines(exp, 'short') : [];
+  const topProject = projects[0];
+  const project = topProject ? topProject.points.slice(0, 2).flatMap((point) => {
+    const clause = toClause(point);
+    return clause.verb ? shorter(clause.text).map((text) => `On ${topProject.title}, I ${text}.`) : [];
+  }) : [];
+  if (topProject) {
+    const tools = topProject.tech.slice(0, 2).join(' and ');
+    project.push(`I worked on ${topProject.title}${tools ? ` using ${tools}` : ''}.`);
+  }
+  const skill = skills[0] ? `I work with ${skills[0]}.` : '';
+  const background = headline ? `I'm ${withArticle(headline)}.` : '';
+  const evidence = intent === 'THANK_YOU' || intent === 'REPLY'
+    ? ['']
+    : [...(projectFirst ? [...project, ...work] : [...work, ...project]), skill, background, ''];
+
+  const roleWords = words(params.roleTitle || '');
+  const postWords = new Set(words(params.context || ''));
+  const onTopicPost = params.contextKind === 'POST' && roleWords.length > 0 && roleWords.every((word) => postWords.has(word));
+  const openers: Record<NonNullable<OutreachDraftParams['intent']>, string[]> = {
+    COLD: [
+      onTopicPost && voice !== 'direct' ? `I saw your post about ${target}.` : `I'm interested in ${target}.`,
+      `I'm interested in ${short}.`,
+    ],
+    REFERRAL: [`I'm interested in ${target}.`, `I'm interested in ${short}.`],
+    FOLLOW_UP: [`I'm following up on my message about ${target}.`, `Following up on ${short}.`],
+    THANK_YOU: [`Thanks for speaking with me about ${target}.`, 'Thanks for speaking with me.'],
+    REPLY: ['Thanks for getting back to me.'],
+  };
+  const questions: Record<NonNullable<OutreachDraftParams['intent']>, string[]> = {
+    COLD: note
+      ? [warm ? 'Would you be open to connecting?' : 'Could we connect?', 'Could we connect?']
+      : specific
+        ? [warm ? 'Would it help if I sent my resume?' : 'Could I send you my resume?', 'Who handles this role?']
+        : ['Is your team hiring at the moment?', 'Who handles hiring?'],
+    REFERRAL: ['Would you be comfortable referring me?', 'Could I ask for a referral?'],
+    FOLLOW_UP: ['Is there anything else I can share?', 'Could I send anything else?'],
+    THANK_YOU: ["I'd be glad to continue the conversation.", 'I appreciate your time.'],
+    REPLY: ['Is there anything else I can share?', 'What else would help?'],
+  };
+  const ask = pickAllowed(questions[intent], banned);
+  const alternateAsks = [...new Set([ask, ...questions[intent].filter((text) => checkStyle(text, { bannedPhrases: banned, checkRhythm: false }).ok)])];
+  // Whole variants keep the context and the ask intact, even in a small composer.
+  for (const opener of [...new Set(openers[intent])]) {
+    for (const proof of [...new Set(evidence)].filter((text) => checkStyle(text, { bannedPhrases: banned, checkRhythm: false }).ok)) {
+      for (const question of alternateAsks) {
+        const body = note
+          ? [hello, opener, proof, question].filter(Boolean).join(' ')
+          : [hello, opener, proof, question, signature].filter(Boolean).join('\n\n');
+        if (body.length <= limit) return { subject: '', body };
+        if (signature) {
+          const unsigned = body.slice(0, -(signature.length + 2));
+          if (unsigned.length <= limit) return { subject: '', body: unsigned };
+        }
+      }
+    }
+  }
+  const brief = [hello, ask].join(' ');
+  return { subject: '', body: brief.length <= limit ? brief : ask };
+}
+
+/** Break generated prose at natural topic changes. Never reformat saved user templates. */
+export function separateOutreachPoints(body: string): string {
+  return body
+    .replace(/^(\b(?:Hi|Hey|Hello|Dear)(?: [^,\n]{1,45})?,)\s+/i, '$1\n\n')
+    .replace(/[ \t]+(?=• )/g, '\n')
+    .replace(/([.!?])\s+(?=(?:At |On |In my |My |Outside |I |I'm |I've |I’d |I'd |Would |Could |Can |Are |Is |Do |Does |How |What |Please |Thanks |Thank you |[A-Z][\w-]*, I ))/g, '$1\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function roleSubject(target: string, matched: string[]): string {
+  const unique = matched.filter((s) => !target.toLowerCase().includes(s.toLowerCase()));
+  for (const count of [2, 1]) {
+    const focus = unique.slice(0, count).join(' and ');
+    if (focus && target.length + focus.length + 3 <= 70) return `${target} | ${focus}`;
+  }
+  return target;
+}
+
 export function buildTemplateOutreach(params: OutreachDraftParams): OutreachDraft {
-  const { skills, headline, experiences, projects: allProjects } = pickOutreachFacts(params);
+  const facts = pickOutreachFacts(params);
+  if (params.channel === 'LINKEDIN') return buildLinkedInDraft(params, facts);
+
+  const { skills, headline, experiences, projects: allProjects } = facts;
   const profile = params.profile;
   const name = profile.fullName || '';
-  const hi = firstName(params.recruiterName) ? `Hi ${firstName(params.recruiterName)},` : 'Hi,';
+  const first = linkedinFirstName(params.recruiterName);
+  const hi = first ? `Hi ${first},` : 'Hi,';
   const { exp, projects, projectFirst } = rankEvidence(experiences, allProjects);
   const opener = openerFor(params);
   const ask = askFor(params);
   const introduces = !params.intent || params.intent === 'COLD' || params.intent === 'REFERRAL';
   const years = profile.experienceYears ?? 0;
-  /** After "Hi Priya, " the sentence continues in lower case. */
-  const openerInline = /^I\b/.test(opener) ? opener : opener[0].toLowerCase() + opener.slice(1);
   const about = !introduces ? '' : headline ? `I'm ${withArticle(headline)}.` : years >= 1 ? `I have ${years} years of experience.`.replace(/^I have 1 years/, 'I have 1 year') : '';
   const skillLine = skills.length ? `I work with ${skills.join(', ')}.` : '';
-
-  if (params.channel === 'LINKEDIN') {
-    const limit = linkedinLimit(params);
-    if (limit <= LINKEDIN_NOTE_MAX) {
-      const safe = params.maxChars ? limit : Math.min(limit, LINKEDIN_NOTE_SAFE);
-      const noteAsk = pickAllowed(introduces ? ['Would love to connect.', 'Could we connect?'] : [ask, 'Could we connect?'], profile.preferences?.writing?.bannedPhrases);
-      const { short } = describeTarget(params);
-      const proofs = [
-        ...(projectFirst ? projectLines(projects[0], false) : []),
-        ...(exp ? experienceLines(exp, 'short') : []),
-        ...(projects[0] && !projectFirst ? projectLines(projects[0], false) : []),
-        skills.length ? `I work with ${skills.slice(0, 2).join(' and ')}.` : '',
-        about,
-        '',
-      ];
-      const openers = [openerInline, `I'm interested in ${short}.`];
-      const candidates = openers.flatMap((o) => proofs.map((p) => [hi, o, p, noteAsk].filter(Boolean).join(' ')));
-      const best =
-        candidates.find((c) => c.length <= safe) ??
-        candidates.find((c) => c.length <= limit) ??
-        [`${hi} ${noteAsk}`, noteAsk, 'Could we connect?'].find((c) => c.length <= limit);
-      return { subject: '', body: best ?? 'Could we connect?' };
-    }
-
-    const expOptions = exp && (introduces || !projectFirst) ? experienceLines(exp, 'full') : [''];
-    // A follow-up, thank-you or reply carries one piece of evidence, not a pitch.
-    const oneProof = !introduces && exp;
-    const projOptions = projects[0] && !(oneProof && !projectFirst) ? projectLines(projects[0], false) : [''];
-    const second = projects[1] && introduces ? projectLines(projects[1], false) : [''];
-    const signoff = name ? `Thanks,\n${name}` : 'Thanks';
-    const bulletBlock = (items: string[]) => {
-      const clean = items.map((x) => x.trim()).filter(Boolean);
-      return clean.length ? clean.map((x) => `• ${x}`).join('\n') : '';
-    };
-    const compose = (e: string, p: string, s: string) => {
-      const ordered = projectFirst && introduces ? [p, s, e] : [e, p, s];
-      const highlights = bulletBlock(ordered);
-      return [`${hi} ${[openerInline, about].filter(Boolean).join(' ')}`, highlights || skillLine, ask, signoff]
-        .filter(Boolean)
-        .join('\n\n');
-    };
-    // Richest first: full evidence, then shorter clauses, then without the second and first project.
-    const variants = [
-      ...second.map((s) => compose(expOptions[0], projOptions[0], s)),
-      ...projOptions.map((p) => compose(expOptions[0], p, '')),
-      ...expOptions.map((e) => compose(e, projOptions[projOptions.length - 1], '')),
-      ...expOptions.map((e) => compose(e, '', '')),
-      compose('', '', ''),
-      [`${hi} ${openerInline}`, ask, signoff].join('\n\n'),
-    ];
-    const body = variants.find((v) => v.length <= limit) ?? `${hi} ${ask}`;
-    return { subject: '', body };
-  }
 
   // ---- email ------------------------------------------------------------------------------------------------------
   const role = params.roleTitle?.trim();
@@ -425,34 +479,29 @@ export function buildTemplateOutreach(params: OutreachDraftParams): OutreachDraf
           : params.intent === 'REPLY'
             ? `Re: ${about1}`
             : role
-              ? `Application for ${about1}${from}`
+              ? roleSubject(about1, facts.relevantSkills)
               : `Interested in ${about1}${from}`;
   const fit = (lines: string[], max: number) => lines.find((l) => l.length <= max) ?? lines[lines.length - 1] ?? '';
   const expShort = exp ? experienceLines(exp, 'short') : [];
   const expLine = exp ? fit(expShort.length ? expShort : experienceLines(exp, 'full'), 220) : '';
   const projLine = projects[0] ? fit(projectLines(projects[0], false), 200) : '';
-  const projLine2 = introduces && projects[1] ? fit(projectLines(projects[1], false), 190) : '';
+  const projLine2 = introduces && !expLine && projects[1]?.score > 0 ? fit(projectLines(projects[1], false), 190) : '';
   const evidence = (introduces
     ? projectFirst
-      ? [projLine, projLine2, expLine]
+      ? [projLine, expLine, projLine2]
       : [expLine, projLine, projLine2]
     : [projectFirst || !expLine ? projLine : expLine]
   )
     .filter(Boolean)
-    .slice(0, 3);
+    .slice(0, 2);
   const middle = evidence.length > 0 ? evidence.map((line) => `• ${line}`).join('\n') : skillLine;
-  const emailAsk =
-    params.intent === 'REFERRAL'
-      ? `I have attached my resume. ${ask}`
-      : introduces
-        ? `I have attached my resume. ${pickAllowed(['If this looks like a fit, could we set up a short call, or could you point me to the right person?', 'Who is the best person to speak to about this?'], profile.preferences?.writing?.bannedPhrases)}`
-        : ask;
+  const attachment = introduces && params.attachResume !== false ? "I've attached my resume." : '';
   const signature =
     profile.preferences?.writing?.signature?.trim() ||
     ['Best regards,', name, [profile.phone, profile.email].filter(Boolean).join(' | '), profile.linkedinUrl ? `LinkedIn: ${profile.linkedinUrl}` : '']
       .filter(Boolean)
       .join('\n');
-  const body = [hi, [opener, about].filter(Boolean).join(' '), middle, emailAsk, signature].filter(Boolean).join('\n\n').trim();
+  const body = [hi, opener, evidence.length ? '' : about, middle, attachment, ask, signature].filter(Boolean).join('\n\n').trim();
   return { subject, body };
 }
 
@@ -463,6 +512,6 @@ export function templateSubjects(params: OutreachDraftParams, first: string): st
   const introduces = !params.intent || params.intent === 'COLD' || params.intent === 'REFERRAL';
   if (!role || !introduces) return first ? [first] : [];
   const at = `${role}${params.company?.trim() ? ` at ${params.company.trim()}` : ''}`;
-  const skills = pickOutreachFacts(params).skills.slice(0, 2).join(' and ');
-  return [first, skills ? `${at}: ${skills} experience` : '', `Question about the ${role} role`].filter((s) => s && s.length <= 90);
+  const focus = roleSubject(at, pickOutreachFacts(params).relevantSkills);
+  return [...new Set([first, focus, at, `Question about the ${role} role`])].filter((s) => s && s.length <= 90).slice(0, 3);
 }

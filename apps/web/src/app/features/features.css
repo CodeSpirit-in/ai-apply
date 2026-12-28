@@ -78,9 +78,14 @@
   color: var(--lp-muted);
 }
 .fp-cards {
-  display: grid;
+  display: flex;
+  flex-wrap: wrap;
   gap: 16px;
   margin-top: 28px !important;
+}
+.fp-cards > li {
+  flex: 1 1 100%;
+  min-width: 0;
 }
 .fp-cards a {
   display: block;
@@ -103,12 +108,12 @@
   font-size: 15px;
 }
 @media (min-width: 720px) {
-  .fp-cards {
-    grid-template-columns: repeat(2, 1fr);
+  .fp-cards > li {
+    flex-basis: calc((100% - 16px) / 2);
   }
 }
 @media (min-width: 1040px) {
-  .fp-cards {
-    grid-template-columns: repeat(3, 1fr);
+  .fp-cards > li {
+    flex-basis: calc((100% - 32px) / 3);
   }
 }

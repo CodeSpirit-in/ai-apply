@@ -425,6 +425,7 @@ export function OutreachScreen({
       company: company.trim() || undefined,
       contextKind: text ? kind : 'NONE',
       context: text.slice(0, 12000) || undefined,
+      attachResume: channel === 'EMAIL' ? attachResume : undefined,
       ...(channel === 'LINKEDIN' ? { variant: note ? ('note' as const) : ('dm' as const) } : {}),
       ...(note ? { maxChars: Math.min(compose?.noteMax ?? NOTE_LIMIT, 300) } : {}),
       ...rest,
@@ -548,8 +549,10 @@ export function OutreachScreen({
         again ? null : readActivePage().catch(() => null),
       ]);
       const from = applyPage(page, chat);
-      const name = manualName.trim() || chat.recruiterName;
-      setRecruiter({ name, url: chat.linkedinUrl, msgs: chat.messages.length, detected: Boolean(chat.recruiterName) });
+      const detectedName = chat.recruiterName ||
+        (chat.source !== 'chat' && page?.source === 'linkedin-profile' ? page.recruiterName : undefined);
+      const name = manualName.trim() || detectedName;
+      setRecruiter({ name, url: chat.linkedinUrl, msgs: chat.messages.length, detected: Boolean(detectedName) });
 
       const base = {
         recruiterName: name || undefined,
@@ -597,7 +600,7 @@ export function OutreachScreen({
           setTyped(true);
           setOk(
             (r.stage === 'connect-note' ? 'Typed into the connection note.' : 'Typed into the LinkedIn message box.') +
-              (chat.recruiterName ? '' : ' Recruiter name not detected, so a generic greeting was used.') +
+              (name ? '' : ' Recruiter name not detected, so a generic greeting was used.') +
               ' Review before sending.',
           );
         } else {
@@ -707,6 +710,8 @@ export function OutreachScreen({
     roleTitle: activeRole || undefined,
     contextKind: context.trim() ? kind : 'NONE',
   };
+  const includeResume = attachResume && (!draft || Boolean(draft.resume));
+  const attachment = { attachResume: includeResume, resumeId: includeResume ? draft?.resume?.id : undefined };
   const sendEmail = (allowDuplicate = false): Promise<void> =>
     run('send', async () => {
       if (Date.now() - swappedAt.current < SWAP_GUARD_MS) throw new Error('The text just changed to the AI version. Check it, then press Send again.');
@@ -714,7 +719,7 @@ export function OutreachScreen({
       try {
         const r = await extensionApi<{ attached: boolean }>('/outreach/send', {
           method: 'POST',
-          body: JSON.stringify({ ...emailMeta, to: to.trim(), subject, body, attachResume, resumeId: draft?.resume?.id, allowDuplicate }),
+          body: JSON.stringify({ ...emailMeta, ...attachment, to: to.trim(), subject, body, allowDuplicate }),
         });
         setOk(`Sent to ${to.trim()}${r.attached ? ' with resume' : ''}.`);
       } catch (e) {
@@ -722,7 +727,7 @@ export function OutreachScreen({
         if (!allowDuplicate && /already emailed/i.test(msg) && window.confirm(`${msg}\n\nSend anyway?`)) {
           const r = await extensionApi<{ attached: boolean }>('/outreach/send', {
             method: 'POST',
-            body: JSON.stringify({ ...emailMeta, to: to.trim(), subject, body, attachResume, resumeId: draft?.resume?.id, allowDuplicate: true }),
+            body: JSON.stringify({ ...emailMeta, ...attachment, to: to.trim(), subject, body, allowDuplicate: true }),
           });
           setOk(`Sent to ${to.trim()}${r.attached ? ' with resume' : ''}.`);
           return;
@@ -735,7 +740,7 @@ export function OutreachScreen({
     run('test', async () => {
       const r = await extensionApi<{ sentTo: string }>('/outreach/test-send', {
         method: 'POST',
-        body: JSON.stringify({ subject, body, attachResume, resumeId: draft?.resume?.id }),
+        body: JSON.stringify({ subject, body, ...attachment }),
       });
       setOk(`Test email sent to your inbox (${r.sentTo}).`);
     });
@@ -1210,7 +1215,8 @@ export function OutreachScreen({
                 <label className="row" style={{ fontSize: 12.5, color: 'var(--text-2)', cursor: 'pointer' }}>
                   <input
                     type="checkbox"
-                    checked={attachResume}
+                    checked={includeResume}
+                    disabled={Boolean(draft && !draft.resume)}
                     onChange={(e) => setAttachResume(e.target.checked)}
                   />
                   Attach my resume{draft?.resume ? ` (${draft.resume.fileName})` : ''}

@@ -1,7 +1,7 @@
 import type { CandidateProfileDto } from '@applypilot/shared-types';
 import { MockAIProvider } from '../src/ai/ai-provider';
 import { buildFactBank } from '../src/ai/quality/fact-bank';
-import { fillTemplate, sentenceDiff, writeOutreach } from '../src/ai/quality/email-engine';
+import { fillTemplate, renderOutreachTemplate, sentenceDiff, STARTER_OUTREACH_TEMPLATES, writeOutreach } from '../src/ai/quality/email-engine';
 
 const profile = {
   id: 'p1',
@@ -71,6 +71,73 @@ describe('templates', () => {
 
   it('reports variables it cannot fill instead of sending a raw placeholder', () => {
     expect(fillTemplate('At {{company}} for {{role}} {{nonsense}}', { company: 'Northwind' }).unresolved).toEqual(expect.arrayContaining(['role', 'nonsense']));
+    expect(fillTemplate('Hi {{first-name}}, at {{company', {}).unresolved).toEqual(['first-name', 'unclosed placeholder']);
+  });
+
+  it('renders every email starter even when the recruiter and role details are missing', () => {
+    const minimal = { ...profile, experiences: [], projects: [], skills: [] };
+    const minimalBank = buildFactBank({ profile: minimal });
+    for (const starter of STARTER_OUTREACH_TEMPLATES.filter((t) => t.channel === 'EMAIL')) {
+      const result = renderOutreachTemplate(
+        { channel: 'EMAIL', contextKind: 'NONE', intent: starter.intent, attachResume: false, template: { ...starter, mode: 'asis' } },
+        { profile: minimal, bank: minimalBank },
+      );
+      expect(result.error).toBeUndefined();
+      expect(result.draft?.subject).toBeTruthy();
+      expect(result.draft?.body).toMatch(/^Hi,\n/);
+      expect(result.draft?.body).toContain('Arjun Rao');
+      expect(result.draft?.body).not.toMatch(/\{\{|^•|Portfolio:|attached|undefined|\bat\s*[.!?]/im);
+    }
+  });
+
+  it('selects the strongest role evidence, uses the recruiter’s name and only mentions a requested attachment', () => {
+    const senior = {
+      ...profile,
+      experiences: [
+        { company: 'RetailCo', designation: 'Store associate', description: 'Helped customers with retail returns.' },
+        ...(profile.experiences ?? []),
+      ],
+    };
+    const starter = STARTER_OUTREACH_TEMPLATES[0];
+    const result = renderOutreachTemplate(
+      { ...base, recruiterName: 'Dr. Priya Shah', attachResume: true, template: { ...starter, mode: 'asis' } },
+      { profile: senior, bank: buildFactBank({ profile: senior }) },
+    );
+    expect(result.draft?.subject).toBe('Backend Engineer at Northwind | Node.js and PostgreSQL');
+    expect(result.draft?.body).toContain('Hi Priya,');
+    expect(result.draft?.body).toContain('cutting sync latency by 40%');
+    expect(result.draft?.body).toContain("I've attached my resume.");
+    expect(result.draft?.body).not.toMatch(/RetailCo|already applied|recently applied/i);
+  });
+
+  it.each(['starter-cold-direct', 'starter-cold-founder', 'starter-cold-proof', 'starter-linkedin-founder', 'starter-linkedin-manager', 'starter-linkedin-dm'])('keeps the role, evidence and one ask easy to scan for %s', (id) => {
+    const starter = STARTER_OUTREACH_TEMPLATES.find((t) => t.id === id)!;
+    const result = renderOutreachTemplate({ ...base, channel: starter.channel, template: { ...starter, mode: 'asis' }, attachResume: false }, { profile, bank });
+    const body = result.draft!.body;
+    const lines = body.split('\n\n');
+    expect(lines[0]).toBe('Hi Priya,');
+    expect(lines[id.endsWith('founder') ? 1 : 2]).toContain('40%');
+    expect(lines[id.endsWith('founder') ? 2 : 1]).toContain('Backend Engineer role at Northwind');
+    expect(lines.at(-2)).toMatch(/^[^?\n]+\?$/);
+    expect(body.match(/\?/g)).toHaveLength(1);
+    expect(body).not.toMatch(/attached|\{\{|undefined/);
+    if (starter.channel === 'LINKEDIN') expect(body).not.toMatch(/•|Best,|Thanks,/);
+  });
+
+  it('switches the proof and subject for the same candidate applying to different jobs', () => {
+    const changing = { ...profile, projects: [{ title: 'Cart Insights', description: 'Analyzed checkout trends in SQL and built a weekly dashboard in Tableau.', technologies: ['SQL', 'Tableau'] }] };
+    const ctx = { profile: changing, bank: buildFactBank({ profile: changing }) };
+    for (const id of ['starter-cold-proof', 'starter-cold-founder', 'starter-linkedin-dm', 'starter-linkedin-founder']) {
+      const starter = STARTER_OUTREACH_TEMPLATES.find((t) => t.id === id)!;
+      const params = { ...base, channel: starter.channel, template: { ...starter, mode: 'asis' as const } };
+      const backend = renderOutreachTemplate(params, ctx).draft!;
+      const data = renderOutreachTemplate({ ...params, roleTitle: 'Data Analyst', context: 'Use SQL and Tableau to report on checkout trends.' }, ctx).draft!;
+      expect(backend.body).toContain('40%');
+      expect(backend.body).not.toContain('Cart Insights');
+      expect(data.body).toContain('Cart Insights');
+      expect(data.body).not.toMatch(/Orbit|40%/);
+      if (starter.channel === 'EMAIL') expect(data.subject).toMatch(/Data Analyst.*Tableau/);
+    }
   });
 
   it('diffs by sentence', () => {
@@ -91,6 +158,8 @@ describe('writeOutreach', () => {
     expect(out?.mode).toBe('generated');
     expect(out?.body).toContain('40%');
     expect(out?.subjectOptions.length).toBeGreaterThanOrEqual(2);
+    expect(out?.body).toContain('eye.\n\nAt Orbit');
+    expect(out?.body).toContain('attached.\n\nWould you');
     // sensitive data never goes to the model
     expect(provider.calls.join('\n')).not.toMatch(/98765/);
   });

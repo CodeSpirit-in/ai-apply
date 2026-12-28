@@ -21,6 +21,7 @@ import { ApiError, apiFetch } from '@/lib/api';
 import { isTrustedGoogleOAuthUrl } from '@/lib/safe-url';
 
 type Channel = 'EMAIL' | 'LINKEDIN';
+type LinkedInFormat = 'dm' | 'note';
 type ContextKind = 'JD' | 'POST' | 'NONE';
 type Tone = 'professional' | 'friendly' | 'concise';
 
@@ -58,6 +59,8 @@ const INTENTS = [
   { value: 'THANK_YOU', label: 'Thank you after interview' },
   { value: 'REPLY', label: 'Reply to their message' },
 ] as const;
+type Intent = (typeof INTENTS)[number]['value'];
+type StarterTemplate = EmailTemplate & { channel: Channel; intent: Intent; variant?: 'note' };
 interface HistoryItem {
   id: string;
   channel: Channel;
@@ -79,10 +82,12 @@ interface History {
 }
 
 const LINKEDIN_LIMIT = 900;
+const LINKEDIN_NOTE_LIMIT = 200;
 
 /** Says plainly who wrote the text on screen. */
 function draftLabel(d: Draft): string {
   if (d.mode === 'template-filled') return 'Your template, details filled in';
+  if (d.mode === 'template-improved') return 'Personalized template with AI edits';
   if (d.instant || d.usedTemplate || d.provider === 'mock') return 'Quick draft from your profile (no AI)';
   return `AI draft · ${d.provider} · ${d.model}`;
 }
@@ -98,6 +103,7 @@ export default function OutreachPage() {
 function OutreachContent() {
   const qc = useQueryClient();
   const [channel, setChannel] = useState<Channel>('LINKEDIN');
+  const [linkedInFormat, setLinkedInFormat] = useState<LinkedInFormat>('dm');
   const [contextKind, setContextKind] = useState<ContextKind>('POST');
   const [context, setContext] = useState('');
   const [recruiterName, setRecruiterName] = useState('');
@@ -107,8 +113,9 @@ function OutreachContent() {
   const [linkedinUrl, setLinkedinUrl] = useState('');
   const [tone, setTone] = useState<Tone>('professional');
   const [senderNote, setSenderNote] = useState('');
-  const [intent, setIntent] = useState<(typeof INTENTS)[number]['value']>('COLD');
+  const [intent, setIntent] = useState<Intent>('COLD');
   const [templateId, setTemplateId] = useState('');
+  const [starterId, setStarterId] = useState('');
   const [templateMode, setTemplateMode] = useState<'improve' | 'asis'>('improve');
   const [tplName, setTplName] = useState('');
   const [attachResume, setAttachResume] = useState(true);
@@ -124,6 +131,8 @@ function OutreachContent() {
   const shownFor = useRef('');
   /** The user edited, sent or copied the text on screen, so nothing may replace it without asking. */
   const touched = useRef(false);
+  /** Only edits made for the current recipient and role can clear a stale draft. */
+  const editedFor = useRef('');
   const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
   // Prefill the recipient when arriving from the Email Validator & Finder (?to=name@company.com).
@@ -141,7 +150,7 @@ function OutreachContent() {
   });
   const starterTemplates = useQuery({
     queryKey: ['outreach-starter-templates'],
-    queryFn: () => apiFetch<Array<{ id: string; name: string; channel: Channel; intent: (typeof INTENTS)[number]['value']; subject: string; body: string }>>('/outreach/starter-templates'),
+    queryFn: () => apiFetch<StarterTemplate[]>('/outreach/starter-templates'),
     staleTime: 10 * 60_000,
   });
   const history = useQuery({
@@ -190,22 +199,28 @@ function OutreachContent() {
     queryKey: ['outreach-templates'],
     queryFn: () => apiFetch<EmailTemplate[]>('/outreach/templates'),
   });
+  const channelStarters = (starterTemplates.data ?? []).filter((template) => template.channel === channel);
+  const starter = channelStarters.find((template) => template.id === starterId);
+  const usesTemplate = Boolean(templateId || starter);
   const saveTemplate = useMutation({
-    mutationFn: () =>
+    mutationFn: (template: Pick<EmailTemplate, 'name' | 'subject' | 'body' | 'intent'>) =>
       apiFetch<EmailTemplate>('/outreach/templates', {
         method: 'POST',
-        body: JSON.stringify({ name: tplName.trim(), intent, subject, body }),
+        body: JSON.stringify(template),
       }),
     onSuccess: (t) => {
       setTplName('');
+      setStarterId('');
       setTemplateId(t.id);
-      setNotice({ tone: 'ok', text: `Saved template "${t.name}". Use {{recruiter_first_name}}, {{company}}, {{role}}, {{my_name}} to personalise it.` });
+      setTemplateMode('asis');
+      setNotice({ tone: 'ok', text: `Saved "${t.name}" to your templates.` });
       void refetchTemplates();
     },
     onError: fail,
   });
   const showDraft = (d: Draft) => {
     touched.current = false;
+    editedFor.current = '';
     setDraftMeta(d);
     setSubject(d.subject);
     setBody(d.body);
@@ -213,10 +228,12 @@ function OutreachContent() {
   };
   const editSubject = (v: string) => {
     touched.current = true;
+    editedFor.current = draftRequestKey;
     setSubject(v);
   };
   const editBody = (v: string) => {
     touched.current = true;
+    editedFor.current = draftRequestKey;
     setBody(v);
   };
   const switchChannel = (c: Channel) => {
@@ -224,31 +241,38 @@ function OutreachContent() {
     requestId.current += 1; // a draft for the other channel must not land here
     setAiPending(false);
     setAiOffer(null);
+    setStarterId('');
     setChannel(c);
   };
+
+  const draftRequest = {
+    channel,
+    tone,
+    contextKind: context.trim() ? contextKind : 'NONE',
+    context: contextKind !== 'NONE' ? context.trim() || undefined : undefined,
+    recruiterName: recruiterName.trim() || undefined,
+    company: company.trim() || undefined,
+    roleTitle: roleTitle.trim() || undefined,
+    senderNote: senderNote.trim() || undefined,
+    intent,
+    templateId: templateId || undefined,
+    template: starter ? { subject: starter.subject, body: starter.body } : undefined,
+    templateMode,
+    variant: channel === 'LINKEDIN' ? linkedInFormat : undefined,
+    maxChars: channel === 'LINKEDIN' && linkedInFormat === 'note' ? LINKEDIN_NOTE_LIMIT : undefined,
+    attachResume: channel === 'EMAIL' ? attachResume : undefined,
+  };
+  const draftRequestKey = JSON.stringify(draftRequest);
 
   /** Shows a draft built from the profile at once, then swaps in the AI version, or offers it if the user has begun editing. */
   const generate = async () => {
     const id = ++requestId.current;
     const current = () => id === requestId.current;
-    const request = {
-      channel,
-      tone,
-      contextKind: context.trim() ? contextKind : 'NONE',
-      context: context.trim() || undefined,
-      recruiterName: recruiterName.trim() || undefined,
-      company: company.trim() || undefined,
-      roleTitle: roleTitle.trim() || undefined,
-      senderNote: senderNote.trim() || undefined,
-      intent,
-      templateId: templateId || undefined,
-      templateMode,
-    };
-    const post = (extra?: { instant: true }) => apiFetch<Draft>('/outreach/generate', { method: 'POST', body: JSON.stringify({ ...request, ...extra }) });
-    const key = JSON.stringify(request);
+    const post = (extra?: { instant: true }) => apiFetch<Draft>('/outreach/generate', { method: 'POST', body: JSON.stringify({ ...draftRequest, ...extra }) });
+    const key = draftRequestKey;
     // Asking again for the same message keeps the better draft on screen until the new one is ready.
     const sameMessage = Boolean(draftMeta) && shownFor.current === key;
-    const wantsQuick = !(templateId && templateMode === 'asis') && !sameMessage;
+    const wantsQuick = !(usesTemplate && templateMode === 'asis') && !sameMessage;
     let aiDone = false;
     setAiPending(true);
     setAiOffer(null);
@@ -277,6 +301,9 @@ function OutreachContent() {
         setAiOffer(d);
       }
       if (noAi) setNotice({ tone: 'err', text: 'The AI version is not available right now. The draft below uses only your profile; edit it or try again.' });
+      if (usesTemplate && templateMode === 'improve' && d.instant && d.mode === 'template-filled') {
+        setNotice({ tone: 'ok', text: 'Your template was personalized. AI editing was unavailable for this draft.' });
+      }
     } catch (e) {
       if (!current()) return;
       const reason = e instanceof Error ? e.message : 'Something went wrong';
@@ -292,12 +319,13 @@ function OutreachContent() {
     roleTitle: roleTitle.trim() || undefined,
     contextKind: context.trim() ? contextKind : 'NONE',
   };
+  const includeResume = attachResume && (!draftMeta || Boolean(draftMeta.resume));
 
   const send = useMutation({
     mutationFn: (allowDuplicate: boolean) =>
       apiFetch<{ attached: boolean; warning: string | null }>('/outreach/send', {
         method: 'POST',
-        body: JSON.stringify({ ...common, to: to.trim(), subject, body, attachResume, allowDuplicate }),
+        body: JSON.stringify({ ...common, to: to.trim(), subject, body, attachResume: includeResume, resumeId: includeResume ? draftMeta?.resume?.id : undefined, allowDuplicate }),
       }),
     onSuccess: (r) => {
       setNotice({
@@ -320,7 +348,7 @@ function OutreachContent() {
     mutationFn: () =>
       apiFetch<{ sentTo: string; attached: boolean; warning: string | null }>('/outreach/test-send', {
         method: 'POST',
-        body: JSON.stringify({ subject, body, attachResume }),
+        body: JSON.stringify({ subject, body, attachResume: includeResume, resumeId: includeResume ? draftMeta?.resume?.id : undefined }),
       }),
     onSuccess: (r) =>
       setNotice({
@@ -361,8 +389,11 @@ function OutreachContent() {
     }
   };
 
-  const linkedinOverLimit = channel === 'LINKEDIN' && body.length > LINKEDIN_LIMIT;
-  const emailReady = channel === 'EMAIL' && subject.trim() && body.trim().length >= 10;
+  const linkedinLimit = linkedInFormat === 'note' ? LINKEDIN_NOTE_LIMIT : LINKEDIN_LIMIT;
+  const linkedinOverLimit = channel === 'LINKEDIN' && body.length > linkedinLimit;
+  const unfilled = /\{\{|\}\}/.test(`${subject}\n${body}`);
+  const stalePersonalization = Boolean(draftMeta && (editedFor.current || shownFor.current) !== draftRequestKey);
+  const emailReady = channel === 'EMAIL' && subject.trim() && body.trim().length >= 10 && !unfilled && !stalePersonalization;
   const gmailReady = Boolean(gmail.data?.connected);
   const profileLink = useMemo(() => {
     const u = linkedinUrl.trim();
@@ -454,6 +485,24 @@ function OutreachContent() {
             ))}
           </div>
 
+          {channel === 'LINKEDIN' && (
+            <label className="block space-y-1 text-xs font-medium">
+              LinkedIn format
+              <select
+                value={linkedInFormat}
+                onChange={(event) => {
+                  const format = event.target.value as LinkedInFormat;
+                  setLinkedInFormat(format);
+                  if (starter && (starter.variant ?? 'dm') !== format) setStarterId('');
+                }}
+                className="h-10 w-full rounded-lg border border-border bg-background px-3 text-sm"
+              >
+                <option value="dm">Direct message</option>
+                <option value="note">Connection note</option>
+              </select>
+            </label>
+          )}
+
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="space-y-1 text-xs font-medium">
               Recruiter name
@@ -529,7 +578,7 @@ function OutreachContent() {
               </select>
             </label>
             <label className="space-y-1 text-xs font-medium">
-              Anything to emphasise (optional)
+              Note for AI (optional)
               <Input value={senderNote} onChange={(e) => setSenderNote(e.target.value)} placeholder="Available to join immediately" />
             </label>
           </div>
@@ -537,7 +586,10 @@ function OutreachContent() {
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="space-y-1 text-xs font-medium">
               What is this message for?
-              <select value={intent} onChange={(e) => setIntent(e.target.value as typeof intent)} className="h-10 w-full rounded-lg border border-border bg-background px-3 text-sm">
+              <select value={intent} onChange={(e) => {
+                setIntent(e.target.value as Intent);
+                setStarterId('');
+              }} className="h-10 w-full rounded-lg border border-border bg-background px-3 text-sm">
                 {INTENTS.map((i) => (
                   <option key={i.value} value={i.value}>
                     {i.label}
@@ -547,8 +599,15 @@ function OutreachContent() {
             </label>
             <label className="space-y-1 text-xs font-medium">
               My own template (optional)
-              <select value={templateId} onChange={(e) => setTemplateId(e.target.value)} className="h-10 w-full rounded-lg border border-border bg-background px-3 text-sm">
-                <option value="">Write it for me</option>
+              <select value={templateId} onChange={(e) => {
+                const saved = templates.find((template) => template.id === e.target.value);
+                setTemplateId(e.target.value);
+                setStarterId('');
+                setTemplateMode('asis');
+                const savedIntent = INTENTS.find((option) => option.value === saved?.intent);
+                if (savedIntent) setIntent(savedIntent.value);
+              }} className="h-10 w-full rounded-lg border border-border bg-background px-3 text-sm">
+                <option value="">{starter ? 'Using starter template below' : 'Write it for me'}</option>
                 {templates.map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.name}
@@ -557,48 +616,57 @@ function OutreachContent() {
               </select>
             </label>
           </div>
-          {templateId && (
+          {usesTemplate && (
             <div className="rounded-lg bg-muted/40 p-3 text-xs">
               <label className="mr-4 inline-flex items-center gap-1.5">
-                <input type="radio" checked={templateMode === 'improve'} onChange={() => setTemplateMode('improve')} /> Improve my template (keeps my wording and structure)
+                <input type="radio" name="outreach-template-mode" checked={templateMode === 'improve'} onChange={() => setTemplateMode('improve')} /> Personalize and polish with AI
               </label>
               <label className="inline-flex items-center gap-1.5">
-                <input type="radio" checked={templateMode === 'asis'} onChange={() => setTemplateMode('asis')} /> Use as-is (only fill names)
+                <input type="radio" name="outreach-template-mode" checked={templateMode === 'asis'} onChange={() => setTemplateMode('asis')} /> Fill in details only
               </label>
             </div>
           )}
 
-          {Boolean(starterTemplates.data?.some((t) => t.channel === channel)) && (
+          {channelStarters.length > 0 && (
             <div className="space-y-1.5 rounded-lg border border-border/70 bg-muted/20 p-3 text-xs">
               <p className="font-medium text-muted-foreground">
-                Quick-load a bulleted {channel === 'EMAIL' ? 'email' : 'LinkedIn'} starter template:
+                {channel === 'EMAIL' ? 'Email' : 'LinkedIn'} starter templates
               </p>
               <div className="flex flex-wrap gap-1.5">
-                {(starterTemplates.data ?? [])
-                  .filter((t) => t.channel === channel)
-                  .map((t) => (
+                {channelStarters.map((t) => (
                     <button
                       key={t.id}
                       type="button"
+                      aria-pressed={starterId === t.id}
                       onClick={() => {
+                        setStarterId(starterId === t.id ? '' : t.id);
+                        setTemplateId('');
+                        setTemplateMode('asis');
                         setIntent(t.intent);
-                        setSubject(t.subject);
-                        setBody(t.body);
-                        setTplName(t.name);
-                        setNotice({ tone: 'ok', text: `Loaded "${t.name}". Edit or click "Save as template" to use with {{variables}}.` });
+                        if (t.channel === 'LINKEDIN') setLinkedInFormat(t.variant ?? 'dm');
                       }}
-                      className="rounded-md border border-border bg-background px-2 py-1 text-[11px] font-medium hover:bg-accent"
+                      className={cn('rounded-md border px-2 py-1 text-xs font-medium hover:bg-accent', starterId === t.id ? 'border-primary bg-primary/10 text-primary' : 'border-border bg-background')}
                     >
                       {t.name}
                     </button>
                   ))}
               </div>
+              {starter && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <p className="text-muted-foreground">Personalize this template with the details above and your profile.</p>
+                  {channel === 'EMAIL' && (
+                    <Button size="sm" variant="outline" type="button" disabled={saveTemplate.isPending} onClick={() => saveTemplate.mutate(starter)}>
+                      Save starter to my templates
+                    </Button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
           <Button className="w-full" onClick={() => void generate()} disabled={aiPending}>
             {aiPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-            {draftMeta ? 'Regenerate draft' : 'Generate draft from my profile'}
+            {usesTemplate ? 'Personalize template' : draftMeta ? 'Regenerate draft' : 'Generate draft from my profile'}
           </Button>
         </Card>
 
@@ -613,12 +681,14 @@ function OutreachContent() {
           {aiPending && (
             <p role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              {draftMeta ? 'Writing the AI version. You can already edit or use this draft; your edits will not be overwritten.' : 'Writing your draft...'}
+              {usesTemplate && templateMode === 'asis'
+                ? 'Filling in your template…'
+                : draftMeta ? 'Writing a new draft. You can still edit the current one.' : 'Writing your draft…'}
             </p>
           )}
           {aiOffer && (
             <div role="status" className="space-y-2 rounded-lg border border-primary/40 bg-primary/5 p-3 text-xs">
-              <p className="font-medium">The AI version is ready. Your current text was kept because you already used or edited it.</p>
+              <p className="font-medium">Another draft is ready to preview.</p>
               <details>
                 <summary className="cursor-pointer">Preview</summary>
                 {aiOffer.subject && <p className="mt-2 font-medium">{aiOffer.subject}</p>}
@@ -626,7 +696,7 @@ function OutreachContent() {
               </details>
               <div className="flex gap-2">
                 <Button size="sm" type="button" onClick={() => showDraft(aiOffer)}>
-                  Use the AI version
+                  Use this draft
                 </Button>
                 <Button size="sm" variant="outline" type="button" onClick={() => setAiOffer(null)}>
                   Keep mine
@@ -680,20 +750,20 @@ function OutreachContent() {
                   <Input className="h-8 max-w-[220px]" placeholder="Save this as my template: name" value={tplName} onChange={(e) => setTplName(e.target.value)} />
                   <Button size="sm" variant="outline" type="button" disabled={!tplName.trim() || saveTemplate.isPending} onClick={() => {
                       touched.current = true;
-                      saveTemplate.mutate();
+                      saveTemplate.mutate({ name: tplName.trim(), intent, subject, body });
                     }}>
                     Save template
                   </Button>
                   <span className="text-muted-foreground">
-                    Tip: use {'{{recruiter_first_name}}'}, {'{{company}}'}, {'{{role}}'}, {'{{top_experience}}'}, {'{{top_project}}'}, {'{{top_skills}}'}, {'{{github_url}}'}, {'{{portfolio_url}}'}.
+                    Use variables such as {'{{recruiter_first_name}}'}, {'{{opportunity}}'}, {'{{top_match}}'} and {'{{resume_note}}'} to reuse the draft.
                   </span>
                 </div>
               )}
               <div className="space-y-1">
-                <Textarea rows={channel === 'EMAIL' ? 13 : 7} value={body} onChange={(e) => editBody(e.target.value)} />
+                <Textarea aria-label={channel === 'EMAIL' ? 'Email body' : 'LinkedIn message'} rows={channel === 'EMAIL' ? 13 : 7} value={body} onChange={(e) => editBody(e.target.value)} />
                 {channel === 'LINKEDIN' && (
                   <p className={cn('text-right text-xs', linkedinOverLimit ? 'text-red-600' : 'text-muted-foreground')}>
-                    {body.length}/{LINKEDIN_LIMIT} (LinkedIn DM)
+                    {body.length}/{linkedinLimit} ({linkedInFormat === 'note' ? 'Connection note' : 'LinkedIn DM'})
                   </p>
                 )}
               </div>
@@ -701,11 +771,13 @@ function OutreachContent() {
               {channel === 'EMAIL' ? (
                 <>
                   <label className="flex items-center gap-2 text-sm">
-                    <input type="checkbox" checked={attachResume} onChange={(e) => setAttachResume(e.target.checked)} />
+                    <input type="checkbox" checked={includeResume} disabled={Boolean(draftMeta && !draftMeta.resume)} onChange={(e) => setAttachResume(e.target.checked)} />
                     <Paperclip className="h-4 w-4" />
-                    Attach my default resume{draftMeta?.resume ? ` (${draftMeta.resume.fileName})` : ''}
+                    Attach my resume{draftMeta?.resume ? ` (${draftMeta.resume.fileName})` : ''}
                     {draftMeta && !draftMeta.resume && <Badge tone="amber">no resume uploaded</Badge>}
                   </label>
+                  {unfilled && <p className="text-xs text-amber-600">Fill in the remaining template details before sending.</p>}
+                  {stalePersonalization && <p className="text-xs text-amber-600">Personalize the draft again to use your updated details.</p>}
                   <div className="flex flex-wrap gap-2">
                     <Button
                       variant="outline"
@@ -734,7 +806,7 @@ function OutreachContent() {
                 </>
               ) : (
                 <div className="flex flex-wrap gap-2">
-                  <Button onClick={() => void copyLinkedIn()} disabled={!body.trim()}>
+                  <Button onClick={() => void copyLinkedIn()} disabled={!body.trim() || unfilled || stalePersonalization || linkedinOverLimit}>
                     <Copy className="h-4 w-4" /> Copy message
                   </Button>
                   {profileLink && (
@@ -746,7 +818,7 @@ function OutreachContent() {
                   )}
                   {linkedinOverLimit && (
                     <p className="w-full text-xs text-amber-600">
-                      Over 900 characters: shorten it so it reads like a quick DM.
+                      Over {linkedinLimit} characters. Shorten the message before using it.
                     </p>
                   )}
                 </div>

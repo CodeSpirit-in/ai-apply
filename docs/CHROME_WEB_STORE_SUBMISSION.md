@@ -16,7 +16,7 @@ This creates:
 
 ## 2. Chrome Web Store Listing & Metadata (Copy-Paste Ready)
 
-- **Name:** `JobSpirit — AI Job Application Assistant` *(40 chars)*
+- **Name:** `JobSpirit - AI Job Application Assistant` *(40 chars)*
 - **Short Summary (Manifest description, 118 chars):**
   `Detect job applications on ATS sites, check match scores, draft grounded answers, and autofill forms with your review.`
 - **Category:** Productivity *(or Workflow & Planning)*

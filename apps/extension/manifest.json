@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "JobSpirit — AI Job Application Assistant",
+  "name": "JobSpirit - AI Job Application Assistant",
   "short_name": "JobSpirit",
   "version": "0.1.2",
   "minimum_chrome_version": "116",

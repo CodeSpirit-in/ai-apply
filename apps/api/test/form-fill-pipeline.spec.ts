@@ -1,4 +1,5 @@
 import type { FormField } from '@applypilot/shared-types';
+import { generateAnswerSchema } from '@applypilot/validation';
 import { MockAIProvider, OpenAICompatibleProvider } from '../src/ai/ai-provider';
 import { AIService } from '../src/ai/ai.module';
 import { answerQuestion, clearAnswerCache } from '../src/ai/quality/answer-engine';
@@ -94,6 +95,30 @@ describe('form filling with a model', () => {
     expect(prompt).not.toMatch(/18 LPA|1800000|30 days|7065273202|arjun@example/);
   });
 
+  it('uses the unsaved posting and character limit when drafting a single answer from the extension', async () => {
+    const answer = 'I want to work on payments APIs. At Orbit I built ledger reconciliation in Node.js.';
+    const provider = new FakeProvider(() => ({ answer }));
+    const request = generateAnswerSchema.parse({
+      profileId: '577630d1-108b-4f8f-8dc9-e6c99cf05087', question: 'Why this job?', questionType: 'textarea',
+      maxLength: 120, jobTitle: job.title, companyName: job.company, jobDescription: 'Build payments APIs with Node.js.',
+    });
+    const result = await service(provider).svc.generateAnswer('u1', request);
+    expect(result.suggestedAnswer).toBe(answer);
+    expect(provider.prompts[0]).toContain('Backend Engineer at Northwind');
+    expect(provider.prompts[0]).toContain('at most 120 characters');
+  });
+
+  it('scopes explicit, tailored and fallback resume reads to the chosen profile or unassigned files', async () => {
+    const findFirst = jest.fn(async (_args: { where: Record<string, unknown> }) => null);
+    const { svc } = service(new FakeProvider(answerAll), { resume: { findFirst } });
+    await svc.loadWritingContext('u1', 'p1', { jobId: 'j1' });
+    await svc.loadWritingContext('u1', 'p1', { resumeId: 'r1' });
+    expect(findFirst).toHaveBeenCalledTimes(3);
+    for (const [{ where }] of findFirst.mock.calls) {
+      expect(where).toMatchObject({ userId: 'u1', OR: [{ profileId: 'p1' }, { profileId: null }] });
+    }
+  });
+
   it('adds pay or notice only when the question asks for it', async () => {
     const p = new FakeProvider(answerAll);
     await answerQuestion({ label: 'Describe your availability and how soon you can join us', fieldType: 'textarea' }, { provider: p, bank, profile, job });
@@ -138,13 +163,58 @@ describe('form filling with a model', () => {
 
   it('reuses an approved answer for the same company, and never one that names another company', async () => {
     const p = new FakeProvider(answerAll);
-    const entry = (companyName: string) => [{ question: 'Why do you want to work here?', answer: LONG, companyName }];
+    const entry = (companyName: string) => [{ question: 'Why do you want to work here?', answer: LONG, companyName, jobTitle: job.title }];
     const q = { label: 'Why do you want to work here?', fieldType: 'textarea' };
     const same = await answerQuestion(q, { provider: p, bank, profile, job, similarApproved: entry('Northwind') });
     expect(same).toMatchObject({ source: 'answer_bank', answer: LONG });
     expect(p.prompts).toHaveLength(0);
     await answerQuestion(q, { provider: p, bank, profile, job: { ...job, company: 'Contoso' }, similarApproved: entry('Northwind') });
     expect(p.prompts.length).toBeGreaterThan(0);
+  });
+
+  it('redrafts for a new job at the same employer and fits short textareas', async () => {
+    const q = { label: 'Why do you want to work here?', fieldType: 'textarea' };
+    const similarApproved = [{ question: q.label, answer: LONG, companyName: job.company, jobTitle: job.title }];
+    const next = { ...job, title: 'Data Analyst', description: 'Analyze merchant trends with SQL.' };
+    const provider = new FakeProvider(() => ({ answer: 'I want to analyze merchant trends. My ledger reconciliation work at Orbit involved PostgreSQL.', usedFacts: ['f999'] }));
+    const ctx = { provider, bank, profile, job: next, similarApproved };
+    expect((await answerQuestion(q, ctx)).source).not.toBe('answer_bank');
+    const r = await answerQuestion({ ...q, maxLength: 140 }, ctx);
+    expect(r.answer).toContain('merchant trends');
+    expect(r.groundedFactIds).toEqual([]);
+    expect(provider.prompts.join(' ')).not.toContain(LONG);
+  });
+
+  it('leaves generic motivation, unrelated citations and ambiguous subjects for review', async () => {
+    const provider = new FakeProvider(() => ({ answer: 'I would love to join Northwind and grow with the team.', values: { k: 'Yes', b: 'Computer Applications' }, evidence: { k: 'f1' } }));
+    const r = await mapFormFields([
+      field('q', 'Why this role?', 'textarea', { maxLength: 120 }),
+      field('k', 'Do you have experience with Kubernetes?', 'radio', { options: ['Yes', 'No'] }),
+      field('b', 'Degree specialization', 'select', { options: ['Computer Applications', 'Civil'] }),
+      field('c', 'Branch', 'select', { options: ['Computer Applications', 'CSE'] }),
+    ], { provider, bank, profile, job });
+    expect(r.mappedValues).toEqual({ c: 'CSE' });
+    expect(r.unanswered).toHaveLength(3);
+  });
+
+  it('does not paste the same paragraph into two distinct custom questions', async () => {
+    const provider = new FakeProvider(answerAll);
+    const r = await mapFormFields([field('why', 'Why Northwind?'), field('story', 'Describe a project you are proud of')], { provider, bank, profile, job });
+    expect(r.mappedValues).toEqual({ why: LONG });
+    expect(r.unanswered[0].reason).toContain('repeats');
+  });
+
+  it('repairs a true but off-topic technical answer and keeps the selected candidate separate', async () => {
+    const q = { label: 'Describe your experience with PostgreSQL', fieldType: 'textarea', maxLength: 180 };
+    const good = 'At Orbit I used PostgreSQL for ledger reconciliation on 2 million rows a day.';
+    const provider = new FakeProvider((prompt) => ({ answer: prompt.includes('specific technology') ? good : 'At Orbit I cut sync latency by 40%.' }));
+    const r = await answerQuestion(q, { provider, bank, profile, job, useCache: true });
+    expect(r.answer).toEqual(good);
+    expect(provider.prompts).toHaveLength(2);
+    const other = { ...profile, id: 'other', experiences: [], projects: [], skills: [], preferences: {} };
+    const second = await answerQuestion(q, { provider, bank: buildFactBank({ profile: other }), profile: other, job, useCache: true });
+    expect(second.answer).toBeNull();
+    expect(second.requiresUserInput).toBe(true);
   });
 
   it('takes a yes from the model only with a fact behind it, and never its no', async () => {
@@ -178,6 +248,27 @@ describe('form filling with a model', () => {
     }
     expect((await svc.selectOption('u1', { label: 'Degree', desiredValue: 'B.Tech', options: ["Bachelor's Degree", "Master's Degree"] })).selectedOption).toBe("Bachelor's Degree");
     expect(pick).not.toHaveBeenCalled();
+  });
+
+  it('prefers the precise study alias regardless of order and never guesses a nearby major', async () => {
+    const p = new FakeProvider(() => ({ selectedOption: 'Computer Applications' }));
+    const { svc } = service(p);
+    const options = ['Computer Applications', 'Computer Engineering', 'Computer Science', 'Computer Science and Engineering'];
+    for (const list of [options, [...options].reverse()]) {
+      const r = await svc.selectOption('u1', { label: 'Major', desiredValue: 'CSE', options: list });
+      expect(r.selectedOption).toBe('Computer Science and Engineering');
+    }
+    const items = [
+      { id: 'a', label: 'Discipline', desiredValue: 'CSE', options: options.slice(0, 2) },
+      { id: 'b', label: 'Academic subject', desiredValue: 'Computer Science', options: ['CSE (AI)', 'CSE (Cybersecurity)'] },
+      { id: 'c', label: 'Branch', desiredValue: 'ECE', options: ['Electrical and Electronics', 'Electronics & Communication Engineering'] },
+      { id: 'd', label: 'Major', desiredValue: 'CSE', options: ['CSE (AI)', 'Computer Science & Engineering (CSE)'] },
+      { id: 'e', label: 'Degree', desiredValue: 'B.Tech', options: ['Bachelor of Engineering', 'Bachelor of Technology'] },
+      { id: 'f', label: 'Major', desiredValue: 'CSE', options: ['CSE (AI)', 'IT'] },
+    ];
+    expect((await svc.selectOptionsBatch('u1', { profileId: 'p1', items })).selectedOptions)
+      .toEqual([null, null, items[2].options[1], items[3].options[1], items[4].options[1], null]);
+    expect(p.prompts).toHaveLength(0);
   });
 
   it('never sends the raw profile from the provider-level form methods', async () => {

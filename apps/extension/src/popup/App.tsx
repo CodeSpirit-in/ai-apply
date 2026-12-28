@@ -75,6 +75,9 @@ const WORKSPACE_STALE_MS = 60_000;
 const keepOrDefault = <T extends { id: string; isDefault: boolean }>(currentId: string, list: T[]): string =>
   list.some((x) => x.id === currentId) ? currentId : ((list.find((x) => x.isDefault) ?? list[0])?.id ?? '');
 
+const resumesForProfile = (list: ResumeDto[], profileId: string) =>
+  list.filter((r) => !r.profileId || r.profileId === profileId);
+
 const isAuthError = (err: unknown) => err instanceof ApiError && (err.status === 401 || err.status === 403);
 
 export function App() {
@@ -149,6 +152,64 @@ export function App() {
   const [reviewDrafts, setReviewDrafts] = useState<Record<string, string>>({});
   const [savingReviewKey, setSavingReviewKey] = useState<string | null>(null);
   const [savedReviewKeys, setSavedReviewKeys] = useState<Record<string, boolean>>({});
+  const [generatingReviewKey, setGeneratingReviewKey] = useState<string | null>(null);
+
+  const generateAnswerForField = async (rowKey: string, fieldId: string, label: string) => {
+    if (!selectedProfileId) {
+      setError('Select a candidate profile first');
+      return;
+    }
+    setGeneratingReviewKey(rowKey);
+    setError(null);
+    try {
+      const field = inspected?.formSchema?.fields.find((item) => item.id === fieldId);
+      const res = await extensionApi<GeneratedAnswerResult & { provider?: string; model?: string }>(
+        '/ai/generate-answer',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            profileId: selectedProfileId,
+            resumeId: selectedResumeId || undefined,
+            jobId: savedJob?.id,
+            question: label,
+            questionType: field?.type,
+            maxLength: field?.maxLength && field.maxLength > 0 ? Math.min(field.maxLength, 10000) : undefined,
+            options: field?.options?.slice(0, 100).filter((o) => o.length <= 300),
+            jobTitle: inspected?.jobDetails?.title?.slice(0, 300),
+            companyName: inspected?.jobDetails?.companyName?.slice(0, 300),
+            jobDescription: inspected?.jobDetails?.description,
+          }),
+        },
+      );
+      const text = res.suggestedAnswer?.trim();
+      if (!text) {
+        setError('Not enough verified profile/resume data to draft this answer automatically.');
+        setOpenReviewKey(rowKey);
+        return;
+      }
+      setReviewDrafts((prev) => ({ ...prev, [rowKey]: text }));
+      setOpenReviewKey(rowKey);
+      setAnswers((prev) => ({ ...prev, [fieldId]: text, [label]: text }));
+      // Immediately push this drafted answer into the open form field on the active tab.
+      const profile = profiles.find((p) => p.id === selectedProfileId);
+      const selectedResume = resumes.find((r) => r.id === selectedResumeId) ?? null;
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (profile && tab?.id) {
+        await withNativeDialogGuard(tab.id, () =>
+          sendTabMessage<{ fillResult?: FillResult }>(tab.id!, {
+            type: 'AUTOFILL_PAGE',
+            profile,
+            resume: selectedResume,
+            answers: { ...answers, [fieldId]: text, [label]: text },
+          }),
+        ).catch(() => null);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not generate AI answer');
+    } finally {
+      setGeneratingReviewKey(null);
+    }
+  };
   const [copiedDebug, setCopiedDebug] = useState(false);
 
   const copyDebugSummary = async () => {
@@ -244,7 +305,8 @@ export function App() {
     setProfiles(w.profiles);
     setResumes(w.resumes);
     setSelectedProfileId((id) => keepOrDefault(id, w.profiles));
-    setSelectedResumeId((id) => keepOrDefault(id, w.resumes));
+    const profileId = keepOrDefault(selectedProfileId, w.profiles);
+    setSelectedResumeId((id) => keepOrDefault(id, resumesForProfile(w.resumes, profileId)));
     // A background refresh must not pull the person away from the screen they are on.
     setScreen((s) => (s === 'LOGIN' ? 'DASHBOARD' : s));
   };
@@ -625,11 +687,9 @@ export function App() {
             resumeId: selectedResumeId || undefined,
             jobId: savedJob?.id,
             question: promptText,
-            jobDescription:
-              inspected?.jobDetails?.description ||
-              (inspected?.jobDetails
-                ? `${inspected.jobDetails.title} at ${inspected.jobDetails.companyName}`
-                : undefined),
+            jobTitle: inspected?.jobDetails?.title?.slice(0, 300),
+            companyName: inspected?.jobDetails?.companyName?.slice(0, 300),
+            jobDescription: inspected?.jobDetails?.description,
           }),
         },
       );
@@ -706,12 +766,20 @@ export function App() {
         expiresAt: res.jobDetails.expiresAt ?? undefined,
         capturedViaExtension: true,
       };
-      const job = await extensionApi<JobDto>('/jobs', {
-        method: 'POST',
-        body: JSON.stringify(safeJobPayload),
-      });
-      if (session !== sessionRef.current) return;
-      setSavedJob(job);
+      // Persist the job in the backend when permitted; if POST /jobs returns 404/conflict (e.g. generic URL
+      // collision), keep the user on JOB_DETECTED so they can still autofill the open form immediately.
+      try {
+        const job = await extensionApi<JobDto>('/jobs', {
+          method: 'POST',
+          body: JSON.stringify(safeJobPayload),
+        });
+        if (session !== sessionRef.current) return;
+        setSavedJob(job);
+      } catch (saveErr) {
+        if (session !== sessionRef.current) return;
+        if (saveErr instanceof ApiError && saveErr.status === 401) throw saveErr;
+        setSavedJob(null);
+      }
     } catch (err) {
       setScreen((s) => (s === 'JOB_DETECTED' ? 'DASHBOARD' : s));
       const msg = err instanceof Error ? err.message : 'Failed to inspect current page';
@@ -1049,6 +1117,11 @@ export function App() {
         : latest.resumes.find((r) => r.id === selectedResumeId)) ?? null;
     if (!profile) {
       setError('Select a candidate profile first');
+      setBusy(false);
+      return;
+    }
+    if (selectedResume?.profileId && selectedResume.profileId !== profile.id) {
+      setError('This resume belongs to a different profile. Choose a resume for the selected candidate.');
       setBusy(false);
       return;
     }
@@ -2409,7 +2482,11 @@ export function App() {
                   className="select"
                   style={{ height: 40 }}
                   value={selectedProfileId}
-                  onChange={(e) => setSelectedProfileId(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setSelectedProfileId(next);
+                    setSelectedResumeId(keepOrDefault('', resumesForProfile(resumes, next)));
+                  }}
                 >
                   {profiles.length === 0 && (
                     <option value="">No profile — create one on the web app</option>
@@ -2435,7 +2512,7 @@ export function App() {
                   onChange={(e) => setSelectedResumeId(e.target.value)}
                 >
                   <option value="">None selected</option>
-                  {resumes.map((r) => (
+                  {resumesForProfile(resumes, selectedProfileId).map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.fileName} {r.isDefault ? '(Default)' : ''}
                     </option>
@@ -3028,21 +3105,39 @@ export function App() {
                       {canSaveAnswer && !isSaved && (
                         <div style={{ paddingLeft: 20 }}>
                           {!isOpen ? (
-                            <button
-                              type="button"
-                              onClick={() => setOpenReviewKey(rowKey)}
-                              style={{
-                                background: 'none',
-                                border: 'none',
-                                padding: 0,
-                                fontSize: 10.5,
-                                color: 'var(--text-1)',
-                                textDecoration: 'underline',
-                                cursor: 'pointer',
-                              }}
-                            >
-                              Fill &amp; save for future forms
-                            </button>
+                            <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                              <button
+                                type="button"
+                                onClick={() => setOpenReviewKey(rowKey)}
+                                style={{
+                                  background: 'none',
+                                  border: 'none',
+                                  padding: 0,
+                                  fontSize: 10.5,
+                                  color: 'var(--text-1)',
+                                  textDecoration: 'underline',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                Fill &amp; save for future forms
+                              </button>
+                              <button
+                                type="button"
+                                disabled={generatingReviewKey === rowKey}
+                                onClick={() => void generateAnswerForField(rowKey, d.fieldId, d.label)}
+                                style={{
+                                  background: 'none',
+                                  border: 'none',
+                                  padding: 0,
+                                  fontSize: 10.5,
+                                  color: 'var(--text-1)',
+                                  textDecoration: 'underline',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                {generatingReviewKey === rowKey ? 'Generating…' : 'Generate AI'}
+                              </button>
+                            </div>
                           ) : (
                             <div style={{ display: 'flex', gap: 6, marginTop: 2 }}>
                               <input

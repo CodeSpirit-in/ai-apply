@@ -90,7 +90,7 @@ describe('outreach: email validation & MIME', () => {
 });
 
 describe('outreach: AI drafts', () => {
-  it('LinkedIn connection note is grounded in profile and <= 300 chars', async () => {
+  it('LinkedIn connection note is grounded in profile and fits the default 200 characters', async () => {
     const out = await new MockAIProvider().generateOutreach({
       channel: 'LINKEDIN',
       variant: 'note',
@@ -103,13 +103,13 @@ describe('outreach: AI drafts', () => {
       contextKind: 'POST',
     });
     expect(out.data.subject).toBe('');
-    expect(out.data.body.length).toBeLessThanOrEqual(300);
+    expect(out.data.body.length).toBeLessThanOrEqual(200);
     expect(out.data.body).toContain('Hi Rohit');
     expect(out.data.body).toContain('TypeScript');
     expect(out.data.body).not.toContain('Rust'); // irrelevant skill not stuffed in
   });
 
-  it('LinkedIn DM names the most relevant experience and project for the role, within limits', async () => {
+  it('LinkedIn DM uses one relevant proof point and one question without résumé bullets', async () => {
     const out = await new MockAIProvider().generateOutreach({
       channel: 'LINKEDIN',
       tone: 'professional',
@@ -120,15 +120,14 @@ describe('outreach: AI drafts', () => {
       contextKind: 'JD',
     });
     const b = out.data.body;
-    expect(b.length).toBeGreaterThan(300);
-    expect(b.length).toBeLessThanOrEqual(900);
+    expect(b.length).toBeLessThanOrEqual(350);
     expect(b).toContain('Hi Rohit');
     expect(b).toContain('Backend Developer Intern');
-    expect(b).toContain('SDE Intern at Acme'); // relevant experience beats the unrelated first one
-    expect(b).not.toContain('Zeta');
-    expect(b).toContain('JobPilot'); // relevant project beats the weather widget
+    expect(b).toContain('JobPilot'); // strongest match for NestJS and PostgreSQL
+    expect(b).not.toMatch(/Zeta|Acme|Weather App|•/);
     expect(b).toContain('NestJS');
-    expect(b).toContain('Asha Verma');
+    expect(b).toMatch(/\nAsha$/);
+    expect(b.match(/\?/g)).toHaveLength(1);
     expect(b).not.toMatch(/\[[A-Za-z ]+\]/);
   });
 
@@ -154,8 +153,10 @@ describe('outreach: AI drafts', () => {
       contextKind: 'JD',
       context: 'Docker required',
     });
-    expect(d.subject).toBe('Application for Backend Engineer at Globex - Asha Verma');
+    expect(d.subject).toBe('Backend Engineer at Globex | Docker');
     expect(d.body).toContain('attached my resume');
+    expect(d.body).toContain("I've attached my resume.\n\nWould you");
+    expect(d.body.match(/\?/g)).toHaveLength(1);
     expect(d.body).toContain('Asha Verma');
     expect(d.body).not.toMatch(/\[[A-Za-z ]+\]/);
     // No banned clichés, no missing article, no double period, and includes strongest experience proof line.
@@ -185,7 +186,7 @@ describe('outreach: AI drafts', () => {
     });
     expect(note.body.length).toBeLessThanOrEqual(200);
     expect(note.body).not.toContain('…');
-    expect(note.body).toMatch(/Would love to connect\.$/);
+    expect(note.body).toMatch(/Could we connect\?$/);
     expect(note.body).not.toMatch(/love to be considered|My core strengths:/i);
 
     const dm = buildTemplateOutreach({
@@ -196,18 +197,21 @@ describe('outreach: AI drafts', () => {
       company: 'Razorpay',
       roleTitle: 'SDE Intern',
     });
-    expect(dm.body).toContain("I'm an SDE Intern.");
-    expect(dm.body).toContain('as an SDE Intern at Acme');
-    expect(dm.body).toMatch(/^• .*as an SDE Intern at Acme/m);
-    expect(dm.body).toMatch(/^• .*JobPilot/m);
+    expect(dm.body).toContain('the SDE Intern role at Razorpay');
+    expect(dm.body).toContain('At Acme, I built REST APIs');
+    expect(dm.body).toContain('at Razorpay.\n\nAt Acme');
+    expect(dm.body).not.toMatch(/JobPilot|•/);
     expect(dm.body).not.toContain('..');
   });
 
-  it('normalizes LLM output: trims LinkedIn length, rejects empty', () => {
+  it('replaces overlong LinkedIn drafts with a complete draft and rejects empty ones', () => {
     const base = { channel: 'LINKEDIN' as const, tone: 'concise' as const, profile };
     const n = normalizeOutreachDraft({ subject: 'x', body: 'a'.repeat(1500) }, base);
-    expect(n.body.length).toBe(900);
-    expect(normalizeOutreachDraft({ body: 'a'.repeat(500) }, { ...base, variant: 'note' }).body.length).toBe(300);
+    expect(n.body.length).toBeLessThan(900);
+    expect(n.body).not.toContain('aaaa');
+    const note = normalizeOutreachDraft({ body: 'a'.repeat(500) }, { ...base, variant: 'note' });
+    expect(note.body.length).toBeLessThanOrEqual(200);
+    expect(note.body).toMatch(/Could we connect\?$/);
     expect(n.subject).toBe('');
     expect(() => normalizeOutreachDraft({ body: '  ' }, base)).toThrow();
   });
@@ -358,6 +362,14 @@ describe('outreach: OutreachService send guards', () => {
     expect(r.sentTo).toBe('asha@gmail.com');
     expect((gmail.send as jest.Mock).mock.calls[0][1]).toMatchObject({ to: 'asha@gmail.com', subject: '[TEST] Hi' });
   });
+
+  it('blocks unresolved template details and attachment claims without a file before sending', async () => {
+    const { svc, gmail } = build();
+    await expect(svc.send('u1', { ...input, subject: 'Role at {{company}}' })).rejects.toThrow('remaining placeholders');
+    await expect(svc.testSend('u1', { ...input, body: 'Hello {{recruiter_name}}, thanks.' })).rejects.toThrow('remaining placeholders');
+    await expect(svc.send('u1', { ...input, attachResume: false, body: "I've attached my resume. Thank you." })).rejects.toThrow('resume is attached');
+    expect(gmail.send).not.toHaveBeenCalled();
+  });
 });
 
 describe('outreach: instant draft wording', () => {
@@ -387,7 +399,7 @@ describe('outreach: instant draft wording', () => {
 
   it('uses the bullet that fits the role best, not the first one', () => {
     const b = build({ context: 'PostgreSQL at scale', contextKind: 'JD' }, job('- Attended daily meetings with the team.\n- Tuned PostgreSQL queries, cutting page load by 40%.'));
-    expect(b).toContain('where I tuned PostgreSQL queries, cutting page load by 40%.');
+    expect(b).toContain('At Acme, I tuned PostgreSQL queries, cutting page load by 40%.');
     expect(b).not.toContain('meetings');
   });
 
@@ -403,7 +415,25 @@ describe('outreach: instant draft wording', () => {
 
   it('does not claim a post is about a role it never mentions', () => {
     const b = build({ company: undefined, context: 'We need a graphic artist for our festival posters', contextKind: 'POST' });
-    expect(b).toContain("I saw your post, and I'm looking for Backend Engineer roles.");
+    expect(b).toContain("I'm interested in the Backend Engineer role.");
+    expect(b).not.toMatch(/your post|graphic artist/i);
+  });
+
+  it('uses a named, matching hiring post without claiming an earlier application', () => {
+    const b = build({ recruiterName: 'Dr. Priya Nair', context: 'Hiring a Backend Engineer for PostgreSQL services.', contextKind: 'POST' });
+    expect(b).toMatch(/^Hi Priya,/);
+    expect(b).toContain('I saw your post about the Backend Engineer role at Globex.');
+    expect(b).not.toMatch(/already applied|recently applied|prior conversation/i);
+  });
+
+  it('respects explicit note limits, including the smallest composer, while preserving a whole ask', () => {
+    expect(linkedinLimit({ variant: 'note' })).toBe(200);
+    expect(linkedinLimit({ variant: 'note', maxChars: 800 })).toBe(300);
+    expect(linkedinLimit({ variant: 'note', maxChars: 50 })).toBe(50);
+    expect(linkedinLimit({ variant: 'dm', maxChars: 220 })).toBe(220);
+    const b = build({ variant: 'note', maxChars: 50, recruiterName: 'LinkedIn Member' });
+    expect(b.length).toBeLessThanOrEqual(50);
+    expect(b).toMatch(/^Hi,.*Could we connect\?$/);
   });
 
   it.each(['COLD', 'REFERRAL', 'FOLLOW_UP', 'THANK_YOU', 'REPLY'] as const)('%s drafts are complete, grounded and inside every limit', (intent) => {
@@ -446,7 +476,8 @@ describe('outreach: what reaches the model', () => {
     parsedData: { skills: ['Kafka'], educations: [], achievements: ['Winner, Smart India Hackathon'], experiences: [{ company: 'Initech', designation: 'Backend Intern', description: 'Moved a PostgreSQL ledger to partitions, cutting report time by 60%.' }] },
   };
   const dm =
-    "Hi Rohit,\n\nYour Backend Engineer opening at Globex mentions query tuning for a payments ledger. At Initech I moved a PostgreSQL ledger to partitions, and report time dropped by 60%.\n\nCould I send you my resume, or is someone else handling this role?\n\nAsha";
+    "Hi Rohit,\n\nYour Backend Engineer opening at Globex mentions query tuning for a payments ledger. At Initech I moved a PostgreSQL ledger to partitions, and report time dropped by 60%.\n\nCould I send you my resume?\n\nAsha";
+  const formattedDm = dm.replace('ledger. At Initech', 'ledger.\n\nAt Initech');
 
   const service = (reply: (n: number, prompt: string) => unknown, opts: { resumes?: (where: Record<string, unknown>) => unknown; tailored?: unknown[]; jobs?: unknown[]; plan?: string; draftsToday?: number; key?: boolean } = {}) => {
     const prompts: string[] = [];
@@ -525,7 +556,7 @@ describe('outreach: what reaches the model', () => {
     expect(p).toContain('Kafka');
     expect(p).not.toMatch(PRIVATE_RE);
     expect(p).not.toContain('asha@example.com');
-    expect(r).toMatchObject({ provider: 'fake', instant: false, body: dm, resume: { id: 'r1' } });
+    expect(r).toMatchObject({ provider: 'fake', instant: false, body: formattedDm, resume: { id: 'r1' } });
   });
 
   it('keeps private fields out of the legacy prompt as well', () => {
@@ -554,6 +585,31 @@ describe('outreach: what reaches the model', () => {
     expect((await svc.generate('u1', { ...input, instant: true })).resume?.id).toBe('r2');
   });
 
+  it('rejects a tailored resume linked to a different profile even for the exact job', async () => {
+    const { svc } = service(() => ({}), { resumes: (w) => w.jobId ? { ...resume, profileId: 'p7' } : null });
+    const draft = await svc.generate('u1', { ...input, jobId: 'j1', instant: true });
+    expect(draft.resume).toBeNull();
+    expect(draft.body).not.toContain('Initech');
+  });
+
+  it('personalizes a selected template without loading AI or using another profile’s resume', async () => {
+    const starter = STARTER_OUTREACH_TEMPLATES[0];
+    const { svc, ai, prisma } = service(() => ({}), { draftsToday: 999, resumes: (w) => (w.isDefault ? { ...resume, profileId: 'p7' } : null) });
+    const result = await svc.generate('u1', { ...input, channel: 'EMAIL', templateMode: 'asis', template: starter, attachResume: true });
+    expect(result).toMatchObject({ mode: 'template-filled', instant: true, resume: null });
+    expect(result.body).toContain('Hi Rohit,');
+    expect(result.body).not.toMatch(/Initech|attached|\{\{/);
+    expect(ai.getProviderForUser).not.toHaveBeenCalled();
+    expect(prisma.aiGeneration.count).not.toHaveBeenCalled();
+  });
+
+  it('explains missing required or deleted template details instead of writing a different message', async () => {
+    const { svc } = service(() => ({}));
+    const request = { ...input, channel: 'EMAIL' as const, templateMode: 'asis' as const };
+    await expect(svc.generate('u1', { ...request, company: undefined, template: { body: 'I am interested in joining {{company}}.' } })).rejects.toThrow('company');
+    await expect(svc.generate('u1', { ...request, templateId: 'removed-template' })).rejects.toThrow('no longer available');
+  });
+
   it.each(['LINKEDIN', 'EMAIL'] as const)('instant %s drafts never touch the AI provider', async (channel) => {
     const { svc, ai, prompts } = service(() => ({}));
     const r = await svc.generate('u1', { ...input, channel, instant: true });
@@ -580,7 +636,7 @@ describe('outreach: what reaches the model', () => {
     const { svc, prompts } = service(() => ({ body: dm.replace('\n\nCould', ' I also ran Kubernetes for 5000 users.\n\nCould') }));
     const r = await svc.generate('u1', input);
     expect(prompts).toHaveLength(1);
-    expect(r.body).toBe(dm);
+    expect(r.body).toBe(formattedDm);
   });
 
   it('retries once with the problem named, then shows the grounded draft', async () => {
@@ -598,9 +654,28 @@ describe('outreach: what reaches the model', () => {
     const { svc, prompts } = service(() => ({ body: long }));
     const r = await svc.generate('u1', { ...input, variant: 'note' });
     expect(prompts).toHaveLength(1);
-    expect(r.body.length).toBeLessThanOrEqual(300);
+    expect(r.body.length).toBeLessThanOrEqual(200);
     expect(r.body).toContain('60%');
     expect(r.body).toMatch(/Would love to connect\.$/);
+  });
+
+  it('corrects a mismatched greeting and removes a note signature without losing the ask', async () => {
+    const { svc, prompts } = service(() => ({
+      body: "Hi Sam, I'm interested in the Backend Engineer role at Globex. Could we connect?\n\nThanks,\nAsha",
+    }));
+    const r = await svc.generate('u1', { ...input, variant: 'note' });
+    expect(prompts).toHaveLength(1);
+    expect(r.body).toBe("Hi Rohit, I'm interested in the Backend Engineer role at Globex. Could we connect?");
+  });
+
+  it('retries a cold DM with an unconfirmed application or more than one ask', async () => {
+    const bad = dm.replace('Your Backend Engineer opening at Globex mentions query tuning for a payments ledger.', 'I already applied for the Backend Engineer role at Globex.')
+      .replace('Could I send you my resume?', 'Can we talk? Could I send you my resume?');
+    const { svc, prompts } = service((n) => ({ body: n === 1 ? bad : dm }));
+    const r = await svc.generate('u1', input);
+    expect(prompts[1]).toContain('has not confirmed a submitted application');
+    expect(prompts[1]).toContain('single clear ask');
+    expect(r.body).toBe(formattedDm);
   });
 });
 
@@ -652,8 +727,10 @@ describe('extension: outreach draft requests', () => {
     expect(intentFromChat([{ from: 'them', text: 'Hello' }, { from: 'me', text: 'Hi' }])).toBe('FOLLOW_UP');
   });
 
-  it('ships 10 valid starter templates and strips empty optional proof bullets cleanly', () => {
-    expect(STARTER_OUTREACH_TEMPLATES).toHaveLength(10);
+  it('ships valid starters for all email intents and strips empty optional proof bullets cleanly', () => {
+    expect(new Set(STARTER_OUTREACH_TEMPLATES.filter((t) => t.channel === 'EMAIL').map((t) => t.intent))).toEqual(
+      new Set(['COLD', 'REFERRAL', 'FOLLOW_UP', 'THANK_YOU', 'REPLY']),
+    );
     for (const tpl of STARTER_OUTREACH_TEMPLATES) {
       const vars = [...`${tpl.subject}\n${tpl.body}`.matchAll(/\{\{\s*([a-z_]+)\s*\}\}/gi)].map((m) => m[1].toLowerCase());
       for (const v of vars) expect(TEMPLATE_VARIABLES).toContain(v);
@@ -663,11 +740,11 @@ describe('extension: outreach draft requests', () => {
       company: 'Northwind',
       role: 'Backend Engineer',
       signature: 'Shivam',
-      top_experience: 'SDE at Acme: cut latency 40%',
-      // top_project and top_skills intentionally missing
+      opportunity: 'the Backend Engineer role at Northwind',
+      // top_match and resume_note intentionally missing
     });
     expect(filled.unresolved).toEqual([]);
-    expect(filled.text).toContain('• Experience: SDE at Acme: cut latency 40%');
-    expect(filled.text).not.toMatch(/• Project:|• Core skills:/);
+    expect(filled.text).toContain('the Backend Engineer role at Northwind');
+    expect(filled.text).not.toMatch(/•|resume is attached/i);
   });
 });

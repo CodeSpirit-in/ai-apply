@@ -21,6 +21,7 @@ export const jobSearchSchema = z.object({
   location: z.string().max(150).optional(),
   sourceType: z.string().max(60).optional(),
   atsPlatform: z.string().max(60).optional(),
+  roleCategory: z.string().max(60).optional(),
   workMode: z.string().max(60).optional(),
   employmentType: z.string().max(60).optional(),
   jobTypes: z.string().max(120).optional(),
@@ -359,6 +360,8 @@ export const generateAnswerSchema = z.object({
   /** Resume to answer from; default: the one tailored for the job, then the default resume. */
   resumeId: z.string().uuid().optional(),
   questionType: z.string().optional(),
+  jobTitle: z.string().max(300).optional(),
+  companyName: z.string().max(300).optional(),
   jobDescription: z.string().optional(),
   applicationId: z.string().uuid().optional(),
   /** Select/radio options and a site length limit let the engine answer in the right shape. */
@@ -569,7 +572,7 @@ export const adminBulkSyncAtsSchema = z.object({
   boardTokens: z.array(z.string().min(1).max(120)).max(50).optional(),
   careerUrl: httpUrlSchema.optional().or(z.literal('')),
   keyword: z.string().max(180).optional(),
-  categories: z.array(z.string().min(1).max(60)).max(20).optional(),
+  categories: z.array(z.string().min(1).max(60)).max(40).optional(),
   syncGroup: z.string().max(120).optional(),
   location: z.string().max(180).optional(),
   remoteOnly: z.boolean().optional(),
@@ -591,7 +594,7 @@ export const careerPageInputSchema = z.object({
   companyName: z.string().max(180).optional().nullable(),
   platform: z.string().max(60).optional().nullable(),
   syncGroup: z.string().max(120).optional().nullable(),
-  defaultCategories: z.array(z.string().min(1).max(60)).max(20).optional().nullable(),
+  defaultCategories: z.array(z.string().min(1).max(60)).max(40).optional().nullable(),
   defaultKeyword: z.string().max(180).optional().nullable(),
   defaultLocation: z.string().max(180).optional().nullable(),
   defaultEmpType: z.enum(['ALL', 'INTERNSHIP', 'FULL_TIME', 'CONTRACT']).optional().nullable(),
@@ -608,7 +611,7 @@ export const testCareerPagesSchema = z.object({
     )
     .min(1)
     .max(50),
-  categories: z.array(z.string().min(1).max(60)).max(20).optional(),
+  categories: z.array(z.string().min(1).max(60)).max(40).optional(),
   keyword: z.string().max(180).optional(),
   location: z.string().max(180).optional(),
   remoteOnly: z.boolean().optional(),
@@ -629,7 +632,7 @@ export const updateCareerPageSchema = careerPageInputSchema.partial().extend({
 export const syncCareerPagesBatchSchema = z.object({
   ids: z.array(z.string().uuid()).max(100).optional(),
   syncAllActive: z.boolean().optional(),
-  categories: z.array(z.string().min(1).max(60)).max(20).optional(),
+  categories: z.array(z.string().min(1).max(60)).max(40).optional(),
   keyword: z.string().max(180).optional(),
   syncGroup: z.string().max(120).optional(),
   location: z.string().max(180).optional(),

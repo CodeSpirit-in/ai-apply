@@ -47,6 +47,7 @@ export const FEATURE_GROUPS: FeatureGroup[] = [
       { id: 'letter', title: 'Cover letters', body: 'Written for one job at one company, in your voice.' },
       { id: 'suggest', title: 'Resume suggestions', body: 'Bullet and project ideas, with blanks for your real numbers.' },
       { id: 'voice', title: 'Your writing voice', body: 'Set a tone, samples and words you never use. Drafts follow it.' },
+      { id: 'versions', title: 'Resume versions', body: 'Keep originals and tailored copies together, rename them and choose a default.' },
     ],
   },
   {
@@ -67,9 +68,10 @@ export const FEATURE_GROUPS: FeatureGroup[] = [
     title: 'Reach',
     intro: 'Talk to the people hiring.',
     items: [
-      { id: 'outreach', title: 'Recruiter outreach', body: 'LinkedIn notes, or emails from your own Gmail: first message, referral, follow-up.' },
+      { id: 'outreach', title: 'Recruiter outreach', body: 'Draft a first message, referral request or follow-up for LinkedIn or email.' },
       { id: 'template', title: 'Email templates', body: 'Your wording. Names and roles are filled in, and edits are shown.' },
       { id: 'email', title: 'Email finder and checker', body: 'Find recruiter emails and check that they can receive mail.' },
+      { id: 'gmail', title: 'Send from Gmail', body: 'Connect your Gmail to send a reviewed email with your resume attached.' },
     ],
   },
   {
@@ -79,6 +81,7 @@ export const FEATURE_GROUPS: FeatureGroup[] = [
     items: [
       { id: 'dashboard', title: 'Dashboard', body: 'Discovered, matched, applied, interviews and offers at a glance.' },
       { id: 'applications', title: 'Applications', body: 'Status, answers and a timeline for every application.' },
+      { id: 'followups', title: 'Follow-ups', body: 'See which applications need a follow-up and get a draft to review.' },
     ],
   },
 ];

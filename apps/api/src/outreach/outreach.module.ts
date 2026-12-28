@@ -32,8 +32,19 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { decryptSecret, encryptSecret } from '../common/ai-keys.util';
 import { CurrentUser, type AuthenticatedUser } from '../common/current-user.decorator';
 import { guardAiOutput, looksLikePromptLeak, sanitizeUntrusted } from '../common/ai-guard';
-import { MockAIProvider, buildTemplateOutreach } from '../ai/ai-provider';
-import { type EmailIntent, type OutreachInput, type OutreachOutput, STARTER_OUTREACH_TEMPLATES, TEMPLATE_VARIABLES, writeOutreach } from '../ai/quality/email-engine';
+import { buildTemplateOutreach } from '../ai/ai-provider';
+import {
+  type EmailIntent,
+  type OutreachInput,
+  type OutreachOutput,
+  STARTER_OUTREACH_TEMPLATES,
+  TEMPLATE_VARIABLES,
+  hasTemplatePlaceholders,
+  mentionsResumeAttachment,
+  renderOutreachTemplate,
+  unknownTemplateVariables,
+  writeOutreach,
+} from '../ai/quality/email-engine';
 import { writeLinkedIn } from '../ai/quality/linkedin-engine';
 import { templateSubjects } from '../ai/quality/outreach-template';
 import { buildOutreachBank, digestContext, dropPrivateLines, roleFromText } from '../ai/quality/outreach-context';
@@ -151,6 +162,7 @@ const generateSchema = z.object({
   templateId: z.string().uuid().optional(),
   template: z.object({ subject: z.string().max(200).optional(), body: z.string().min(10).max(4000) }).optional(),
   templateMode: z.enum(['asis', 'improve']).default('improve'),
+  attachResume: z.boolean().optional(),
   /** Return a draft built from the user's own facts right away, without calling an AI model. */
   instant: z.boolean().optional(),
   conversation: z
@@ -191,6 +203,16 @@ const logSchema = z.object({
 
 type GenerateInput = z.infer<typeof generateSchema>;
 type SendInput = z.infer<typeof sendSchema>;
+
+function fillsTemplateOnly(input: GenerateInput): boolean {
+  return input.templateMode === 'asis' && Boolean(input.template || input.templateId);
+}
+
+function validateEmailPersonalization(subject: string, body: string) {
+  if (hasTemplatePlaceholders(`${subject}\n${body}`)) {
+    throw new BadRequestException('Personalize the email template or replace its remaining placeholders before sending.');
+  }
+}
 
 const RESUME_SELECT = { id: true, fileName: true, parsedText: true, parsedData: true, profileId: true } as const;
 
@@ -436,9 +458,10 @@ export class OutreachService {
    * by the company and role the user is writing about.
    */
   private async tailoredResume(userId: string, input: GenerateInput) {
+    const scope = input.profileId ? { userId, OR: [{ profileId: input.profileId }, { profileId: null }] } : { userId };
     if (input.jobId) {
       return this.prisma.resume.findFirst({
-        where: { userId, kind: 'TAILORED', jobId: input.jobId },
+        where: { ...scope, kind: 'TAILORED', jobId: input.jobId },
         orderBy: { createdAt: 'desc' },
         select: RESUME_SELECT,
       });
@@ -447,7 +470,7 @@ export class OutreachService {
     const role = (input.roleTitle ?? '').toLowerCase().match(/[a-z0-9+#]{2,}/g) ?? [];
     if (!company || !role.length) return null;
     const mine = await this.prisma.resume.findMany({
-      where: { userId, kind: 'TAILORED', jobId: { not: null } },
+      where: { ...scope, kind: 'TAILORED', jobId: { not: null } },
       orderBy: { createdAt: 'desc' },
       take: 30,
       select: { id: true, jobId: true },
@@ -480,10 +503,10 @@ export class OutreachService {
       this.prisma.outreachMessage.findMany({ where: { userId }, orderBy: { createdAt: 'desc' }, take: 6, select: { body: true } }),
       !input.template && input.templateId ? this.prisma.emailTemplate.findFirst({ where: { id: input.templateId, userId } }) : null,
     ]);
-    // The default resume, unless it belongs to another profile and the chosen profile has its own.
-    const defaultFits = defaultResume && (!defaultResume.profileId || !input.profileId || defaultResume.profileId === input.profileId);
-    const resume = tailored ?? (defaultFits ? defaultResume : (profileResume ?? defaultResume));
-    return { profile, resume, usedTailored: Boolean(tailored), recent: recent.map((r) => r.body), savedTemplate };
+    // A resume tied to another profile cannot personalize the chosen profile's message.
+    const chosenId = input.profileId ?? profile.id;
+    const resume = [tailored, defaultResume, profileResume].find((r) => r && (!r.profileId || r.profileId === chosenId)) ?? null;
+    return { profile, resume, usedTailored: Boolean(resume && resume === tailored), recent: recent.map((r) => r.body), savedTemplate };
   }
 
   private loadContext(userId: string, input: GenerateInput) {
@@ -517,7 +540,7 @@ export class OutreachService {
 
   /** Same request twice at once (double click, two open windows) shares one model call. */
   generate(userId: string, input: GenerateInput) {
-    if (input.instant) return this.writeDraft(userId, input);
+    if (input.instant || fillsTemplateOnly(input)) return this.writeDraft(userId, input);
     const key = createHash('sha256').update(JSON.stringify([userId, input])).digest('hex');
     const running = this.inFlight.get(key);
     if (running) return running;
@@ -531,10 +554,13 @@ export class OutreachService {
   private async writeDraft(userId: string, input: GenerateInput) {
     const [{ profile, resume, usedTailored, recent, savedTemplate }, provider] = await Promise.all([
       this.loadContext(userId, input),
-      input.instant ? null : this.ai.getProviderForUser(userId),
+      input.instant || fillsTemplateOnly(input) ? null : this.ai.getProviderForUser(userId),
     ]);
+    if (input.templateId && !input.template && !savedTemplate) {
+      throw new BadRequestException('This saved template is no longer available. Choose another template.');
+    }
     // Everything the user pasted or read off a page is untrusted: strip instruction-like text and fence it as data.
-    const oneLine = (v?: string) => sanitizeUntrusted(v, 120).text.replace(/\s+/g, ' ') || undefined;
+    const oneLine = (v?: string, max = 160) => sanitizeUntrusted(v, max).text.replace(/\s+/g, ' ') || undefined;
     const context = input.context ? sanitizeUntrusted(input.context, 12000).text || undefined : undefined;
     const roleTitle = oneLine(input.roleTitle) ?? (input.contextKind !== 'NONE' ? roleFromText(context) : undefined);
     const company = oneLine(input.company);
@@ -548,10 +574,11 @@ export class OutreachService {
       profile,
       resumeText: resume?.parsedText,
       resumeData: resume?.parsedData ?? undefined,
+      attachResume: input.channel === 'EMAIL' && input.attachResume !== false && Boolean(resume),
       conversation,
       variant: input.variant,
       maxChars: input.maxChars,
-      recruiterName: oneLine(input.recruiterName),
+      recruiterName: oneLine(input.recruiterName, 120),
       company,
       roleTitle,
       context,
@@ -585,6 +612,7 @@ export class OutreachService {
       contextKind: input.contextKind,
       senderNote,
       conversation,
+      attachResume: params.attachResume,
       variant: input.variant,
       maxChars: input.maxChars,
       template,
@@ -592,11 +620,10 @@ export class OutreachService {
     };
 
     /** No model: the user's own facts (or their own template with the variables filled). */
-    const localDraft = async (): Promise<OutreachOutput> => {
-      const filled = template
-        ? await writeOutreach({ ...engineInput, template: { ...template, mode: 'asis' } }, { provider: new MockAIProvider(), bank, profile })
-        : null;
-      if (filled) return filled;
+    const personalized = template ? renderOutreachTemplate({ ...engineInput, template }, { bank, profile }) : undefined;
+    if (personalized?.error) throw new BadRequestException(personalized.error);
+    const localDraft = (): OutreachOutput => {
+      if (personalized?.draft) return personalized.draft;
       const d = buildTemplateOutreach(params);
       return { subject: d.subject, subjectOptions: templateSubjects(params, d.subject), body: d.body, mode: 'generated', quality: { attempts: 0, passed: true, issues: [] } };
     };
@@ -624,7 +651,7 @@ export class OutreachService {
       };
     };
     const local = { provider: 'mock', model: 'grounded-template', usedTemplate: true, instant: true };
-    if (input.instant || !provider) return respond(await localDraft(), local);
+    if (input.instant || !provider) return respond(localDraft(), local);
 
     let v2: OutreachOutput | null = null;
     try {
@@ -655,7 +682,7 @@ export class OutreachService {
       }
     }
     // Asking the same provider again with an older prompt only made people wait longer; this draft is already grounded.
-    return respond(await localDraft(), local);
+    return respond(localDraft(), local);
   }
 
   // ---- user email templates ---------------------------------------------------------------------------------------
@@ -665,10 +692,9 @@ export class OutreachService {
 
   async saveTemplate(userId: string, input: z.infer<typeof templateSchema>) {
     // Reject variables we cannot fill so a template never reaches a recruiter with a raw {{placeholder}} in it.
-    const used = [...`${input.subject}\n${input.body}`.matchAll(/\{\{\s*([a-z_]+)\s*\}\}/gi)].map((m) => m[1].toLowerCase());
-    const unknown = used.filter((v) => !(TEMPLATE_VARIABLES as readonly string[]).includes(v));
+    const unknown = unknownTemplateVariables(`${input.subject}\n${input.body}`);
     if (unknown.length) {
-      throw new BadRequestException(`Unknown template variable(s): ${[...new Set(unknown)].join(', ')}. Allowed: ${TEMPLATE_VARIABLES.join(', ')}`);
+      throw new BadRequestException(`Invalid template variable(s): ${unknown.join(', ')}. Allowed: ${TEMPLATE_VARIABLES.join(', ')}`);
     }
     const count = await this.prisma.emailTemplate.count({ where: { userId } });
     if (count >= 30) throw new BadRequestException('You can keep up to 30 templates. Delete one first.');
@@ -712,6 +738,7 @@ export class OutreachService {
   async send(userId: string, input: SendInput) {
     const to = input.to.trim().toLowerCase();
     if (!isValidEmail(to)) throw new BadRequestException('Enter a valid recruiter email address.');
+    validateEmailPersonalization(input.subject, input.body);
 
     const since24h = new Date(Date.now() - 24 * 3600 * 1000);
     const sentToday = await this.prisma.outreachMessage.count({
@@ -754,6 +781,9 @@ export class OutreachService {
       this.loadAttachment(userId, input.attachResume, validResumeId ?? undefined),
       this.displayName(userId),
     ]);
+    if (!attachment && mentionsResumeAttachment(input.body)) {
+      throw new BadRequestException('The email says your resume is attached. Attach your resume or update the message before sending.');
+    }
     const base = {
       userId,
       channel: 'EMAIL' as const,
@@ -792,12 +822,16 @@ export class OutreachService {
 
   /** Sends the exact message to the user's own Gmail so they can inspect it before the real send. */
   async testSend(userId: string, input: z.infer<typeof testSendSchema>) {
+    validateEmailPersonalization(input.subject, input.body);
     const st = await this.gmail.status(userId);
     if (!st.connected || !st.email) throw new BadRequestException('Connect Gmail first to send a test.');
     const [{ attachment, warning }, fromName] = await Promise.all([
       this.loadAttachment(userId, input.attachResume, input.resumeId),
       this.displayName(userId),
     ]);
+    if (!attachment && mentionsResumeAttachment(input.body)) {
+      throw new BadRequestException('The email says your resume is attached. Attach your resume or update the message before sending.');
+    }
     const sent = await this.gmail.send(userId, {
       to: st.email,
       subject: `[TEST] ${input.subject}`,

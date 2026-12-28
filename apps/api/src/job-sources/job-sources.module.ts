@@ -1,61 +1,78 @@
 import { safeFetch } from '../common/security';
 import { BadRequestException, Injectable, Logger, Module } from '@nestjs/common';
 import {
-  ADMIN_SYNC_ROLE_PRESETS,
+  classifyJobLevel,
+  classifyJobRole,
   CURATED_ATS_BOARD_TOKENS,
+  getRoleSearchTerms,
+  getRoleSearchVariants,
   inferSyncGroup,
+  matchesRoleTitle,
+  normalizeCanonicalJobUrl,
+  normalizeJobTitle,
+  resolveJobRoleCategory,
 } from '@applypilot/config';
 import type { JobDetails, JobSourceType } from '@applypilot/shared-types';
 import { detectATSAdapter } from '@applypilot/ats-adapters';
 
-const TRACKING_QUERY_PARAMS = new Set([
-  'utm_source',
-  'utm_medium',
-  'utm_campaign',
-  'utm_term',
-  'utm_content',
-  'ref',
-  'refid',
-  'source',
-  'gh_src',
-  'trk',
-  'trackingid',
-  'icid',
-  'fbclid',
-  'gclid',
-]);
-
-export function normalizeCanonicalJobUrl(rawUrl?: string | null): string {
-  const clean = (rawUrl || '').trim();
-  if (!clean) return '';
-  try {
-    const parsed = new URL(clean);
-    parsed.hash = '';
-    const kept = new URLSearchParams();
-    for (const [k, v] of parsed.searchParams.entries()) {
-      if (!TRACKING_QUERY_PARAMS.has(k.toLowerCase())) {
-        kept.append(k, v);
-      }
-    }
-    kept.sort();
-    parsed.search = kept.toString() ? `?${kept.toString()}` : '';
-    const hostPath = `${parsed.protocol}//${parsed.hostname.toLowerCase().replace(/^www\./, '')}${parsed.pathname.replace(/\/+$/, '')}${parsed.search}`;
-    return hostPath;
-  } catch {
-    return clean.split('#')[0].replace(/\/+$/, '').toLowerCase();
-  }
+export function jobPostingKey(job: JobDetails): string | null {
+  const url = normalizeCanonicalJobUrl(job.applicationUrl);
+  if (url) return `url:${url}`;
+  const company = normalizeJobTitle(job.companyName).trim();
+  const title = normalizeJobTitle(job.title).trim();
+  const location = normalizeJobTitle(job.location || '').trim();
+  return company && title ? `ct:${company}::${title}::${location}` : null;
 }
 
-export function normalizeCompanyTitleKey(companyName?: string | null, title?: string | null): string {
-  const norm = (v?: string | null) =>
-    (v || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim();
-  const c = norm(companyName);
-  const t = norm(title);
-  if (!c || !t) return '';
-  return `${c}::${t}`;
+const employmentLabels = {
+  INTERNSHIP: 'Internship',
+  FULL_TIME: 'Full-time',
+  PART_TIME: 'Part-time',
+  CONTRACT: 'Contract',
+  UNKNOWN: undefined,
+};
+
+export interface BoardScanResult {
+  platform: string;
+  token: string;
+  company: string;
+  fetched: number;
+  matched: number;
+  succeeded: boolean;
+}
+
+function normalizeWorkplaceType(workplaceType?: string): string | undefined {
+  const mode = normalizeJobTitle(workplaceType || '').trim();
+  if (['remote', 'fully remote', 'work from home', 'wfh'].includes(mode)) return 'Remote';
+  if (mode === 'hybrid') return 'Hybrid';
+  if (mode === 'on site' || mode === 'onsite') return 'On-site';
+  return undefined;
+}
+
+export function resolveJobWorkMode(job: Pick<JobDetails, 'workMode' | 'location' | 'title'>): string | undefined {
+  const reported = normalizeWorkplaceType(job.workMode);
+  if (reported) return reported;
+
+  const location = job.location || '';
+  const title = job.title;
+  if (/\bhybrid\b/i.test(location) || /\(hybrid\)|\bhybrid$/i.test(title)) return 'Hybrid';
+  if (/\bon[- ]?site\b/i.test(location)) return 'On-site';
+  if (/\b(?:non[- ]remote|not remote|no remote)\b/i.test(`${location} ${title}`)) return job.workMode;
+  if (/\b(?:remote|work from home|wfh)\b/i.test(location)) return 'Remote';
+  if (
+    /\bremote$/i.test(title) ||
+    /(?:^|\(|\[|[–—|]| - )\s*(?:fully )?remote\b(?!\s+(?:sensing|control|access|support|monitoring|patient)\b)/i.test(title)
+  ) return 'Remote';
+  return job.workMode;
+}
+
+function formatJobLocations(primary?: string, others: Array<string | undefined> = []): string | undefined {
+  const unique = new Map<string, string>();
+  for (const value of [primary, ...others]) {
+    const location = value?.trim();
+    if (location && !unique.has(location.toLowerCase())) unique.set(location.toLowerCase(), location);
+  }
+  return [...unique.values()].join(' · ') || undefined;
 }
 
 export function detectCareerPageMeta(rawUrl: string): {
@@ -257,6 +274,7 @@ export class JobSourcesService {
           content?: string;
           absolute_url: string;
           location?: { name?: string };
+          departments?: Array<{ name?: string }>;
           updated_at?: string;
         }>;
       };
@@ -270,7 +288,7 @@ export class JobSourcesService {
         sourcePlatform: 'GREENHOUSE',
         atsPlatform: 'GREENHOUSE',
         postedAt: j.updated_at,
-        metadata: { boardToken },
+        metadata: { boardToken, department: j.departments?.length === 1 ? j.departments[0].name : undefined },
       }));
     }
 
@@ -284,7 +302,8 @@ export class JobSourcesService {
         descriptionPlain?: string;
         description?: string;
         hostedUrl: string;
-        categories?: { location?: string; commitment?: string };
+        categories?: { location?: string; allLocations?: string[]; commitment?: string; department?: string; team?: string };
+        workplaceType?: string;
         createdAt?: number;
       }>;
       return items.map((j) => ({
@@ -292,13 +311,14 @@ export class JobSourcesService {
         companyName: companyOverride || boardToken,
         title: j.text,
         description: j.descriptionPlain || stripHtml(j.description || j.text),
-        location: j.categories?.location,
+        location: formatJobLocations(j.categories?.location, j.categories?.allLocations),
         employmentType: j.categories?.commitment,
+        workMode: normalizeWorkplaceType(j.workplaceType),
         applicationUrl: j.hostedUrl,
         sourcePlatform: 'LEVER',
         atsPlatform: 'LEVER',
         postedAt: j.createdAt ? new Date(j.createdAt).toISOString() : undefined,
-        metadata: { boardToken },
+        metadata: { boardToken, department: j.categories?.department, team: j.categories?.team },
       }));
     }
 
@@ -314,22 +334,35 @@ export class JobSourcesService {
           descriptionHtml?: string;
           jobUrl: string;
           location?: string;
+          secondaryLocations?: Array<{
+            location?: string;
+            address?: { addressLocality?: string; addressRegion?: string; addressCountry?: string };
+          }>;
           employmentType?: string;
+          workplaceType?: string;
+          isRemote?: boolean;
+          department?: string;
+          team?: string;
+          isListed?: boolean;
           publishedAt?: string;
         }>;
       };
-      return (data.jobs ?? []).map((j) => ({
+      return (data.jobs ?? []).filter((j) => j.isListed !== false).map((j) => ({
         externalJobId: j.id,
         companyName: companyOverride || boardToken,
         title: j.title,
         description: j.descriptionPlain || stripHtml(j.descriptionHtml || j.title),
-        location: j.location,
+        location: formatJobLocations(j.location, j.secondaryLocations?.map(({ location, address }) =>
+          location?.trim() || [address?.addressLocality, address?.addressRegion, address?.addressCountry]
+            .filter(Boolean).join(', '),
+        )),
         employmentType: j.employmentType,
+        workMode: normalizeWorkplaceType(j.workplaceType) ?? (j.isRemote ? 'Remote' : undefined),
         applicationUrl: j.jobUrl,
         sourcePlatform: 'ASHBY',
         atsPlatform: 'ASHBY',
         postedAt: j.publishedAt,
-        metadata: { boardToken },
+        metadata: { boardToken, department: j.department, team: j.team },
       }));
     }
 
@@ -369,20 +402,31 @@ export class JobSourcesService {
     }
 
     if (upper === 'SMARTRECRUITERS') {
-      const url = `https://api.smartrecruiters.com/v1/companies/${cleanToken}/postings?limit=50`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(12000) });
-      if (!res.ok) throw new Error(`SmartRecruiters API responded with ${res.status}`);
-      const data = (await res.json()) as {
-        content?: Array<{
-          id: string;
-          name: string;
-          releasedDate?: string;
-          company?: { name?: string };
-          location?: { city?: string; country?: string; remote?: boolean };
-          typeOfEmployment?: { label?: string };
-        }>;
+      type Posting = {
+        id: string;
+        name: string;
+        releasedDate?: string;
+        company?: { name?: string };
+        location?: { city?: string; country?: string; remote?: boolean };
+        typeOfEmployment?: { label?: string };
       };
-      return (data.content ?? []).map((j) => ({
+      const postings = new Map<string, Posting>();
+      const limit = 100;
+      const signal = AbortSignal.timeout(20000);
+      let offset = 0;
+      while (true) {
+        const url = `https://api.smartrecruiters.com/v1/companies/${cleanToken}/postings?limit=${limit}&offset=${offset}`;
+        const res = await fetch(url, { signal });
+        if (!res.ok) throw new Error(`SmartRecruiters API responded with ${res.status}`);
+        const { content = [], totalFound } = (await res.json()) as { content?: Posting[]; totalFound?: number };
+        const previousCount = postings.size;
+        for (const posting of content) postings.set(posting.id, posting);
+        offset += content.length;
+        if (totalFound !== undefined ? offset >= totalFound : content.length < limit) break;
+        if (!content.length) throw new Error('SmartRecruiters stopped before the last posting page');
+        if (postings.size === previousCount) throw new Error('SmartRecruiters returned a repeated posting page');
+      }
+      return [...postings.values()].map((j) => ({
         externalJobId: j.id,
         companyName: companyOverride || j.company?.name || boardToken,
         title: j.name,
@@ -732,19 +776,9 @@ export class JobSourcesService {
     }
 
     try {
-      const res = await safeFetch(url, {
-        headers: { 'User-Agent': 'JobSpirit-ATS-Sync/1.0' },
-        signal: AbortSignal.timeout(12000),
-      });
-      if (res.ok) {
-        const html = await res.text();
-        const jsonLdJobs = extractJsonLdJobPostings(html, url, upper, input.companyName?.trim());
-        if (jsonLdJobs.length > 0) {
-          return jsonLdJobs.slice(0, 50);
-        }
-      }
+      return await this.scrapeCareerUrlListings(url, upper, input.companyName?.trim());
     } catch (err) {
-      this.logger.debug(`Career page batch JSON-LD parse skipped for ${url}: ${err instanceof Error ? err.message : String(err)}`);
+      this.logger.debug(`Career page listing fetch skipped for ${url}: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     const single = await this.importFromUrl(url);
@@ -758,38 +792,17 @@ export class JobSourcesService {
   }
 
   private enrichNormalizedJob(job: JobDetails): JobDetails {
-    const titleLower = job.title.toLowerCase();
-    const locLower = (job.location || '').toLowerCase();
-    const descLower = (job.description || '').slice(0, 600).toLowerCase();
-
-    let workMode = job.workMode;
-    if (!workMode) {
-      if (locLower.includes('remote') || titleLower.includes('remote')) {
-        workMode = 'Remote';
-      } else if (locLower.includes('hybrid') || titleLower.includes('hybrid')) {
-        workMode = 'Hybrid';
-      }
-    }
-
-    let employmentType = job.employmentType;
-    if (!employmentType) {
-      if (/\bintern\b|\binternship\b|\btrainee\b/i.test(job.title)) {
-        employmentType = 'Internship';
-      } else if (/\bcontract\b|\bfreelance\b/i.test(job.title)) {
-        employmentType = 'Contract';
-      } else if (descLower.includes('full-time') || descLower.includes('full time')) {
-        employmentType = 'Full-time';
-      }
-    }
-
-    return { ...job, workMode, employmentType };
+    const workMode = resolveJobWorkMode(job);
+    const { jobType } = classifyJobLevel(job);
+    return { ...job, workMode, employmentType: job.employmentType || employmentLabels[jobType] };
   }
 
   private matchesBulkFilters(
     job: JobDetails,
     filters: {
       keywords: string[];
-      categoryKeywordGroups: string[][];
+      roleQueries: Array<{ phrases: string[]; terms: string[][] }>;
+      categoryIds: Set<string>;
       locations: string[];
       remoteOnly?: boolean;
       employmentType?: string;
@@ -803,19 +816,13 @@ export class JobSourcesService {
     const companyLower = (job.companyName || '').toLowerCase();
     const locLower = (job.location || '').toLowerCase();
     const workModeLower = (job.workMode || '').toLowerCase();
-    const empLower = (job.employmentType || '').toLowerCase();
-    const haystack = `${titleLower} ${companyLower} ${descLower} ${empLower}`;
+    const haystack = `${titleLower} ${companyLower} ${descLower} ${(job.employmentType || '').toLowerCase()}`;
 
-    if (filters.categoryKeywordGroups.length > 0) {
-      const matchesAnyCategory = filters.categoryKeywordGroups.some((group) =>
-        group.some((kw) => haystack.includes(kw)),
-      );
-      if (!matchesAnyCategory) return false;
-    }
+    if (filters.categoryIds.size && !filters.categoryIds.has(classifyJobRole(job.title, job.metadata)?.id || 'OTHER')) return false;
 
-    if (filters.keywords.length > 0) {
-      const anyMatch = filters.keywords.some((kw) => haystack.includes(kw));
-      if (!anyMatch) return false;
+    if (filters.keywords.length && !filters.keywords.some((kw) => haystack.includes(kw))) {
+      const normalizedTitle = normalizeJobTitle(job.title);
+      if (!filters.roleQueries.some(({ phrases, terms }) => matchesRoleTitle(normalizedTitle, phrases, terms))) return false;
     }
 
     if (filters.locations.length > 0) {
@@ -825,25 +832,11 @@ export class JobSourcesService {
       if (!anyLoc) return false;
     }
 
-    if (filters.remoteOnly) {
-      const isRemote =
-        workModeLower.includes('remote') ||
-        locLower.includes('remote') ||
-        titleLower.includes('remote');
-      if (!isRemote) return false;
-    }
+    if (filters.remoteOnly && workModeLower !== 'remote') return false;
 
     if (filters.employmentType && filters.employmentType !== 'ALL') {
-      if (filters.employmentType === 'INTERNSHIP') {
-        const isIntern = empLower.includes('intern') || /\bintern\b|\binternship\b|\btrainee\b/i.test(job.title);
-        if (!isIntern) return false;
-      } else if (filters.employmentType === 'CONTRACT') {
-        const isContract = empLower.includes('contract') || /\bcontract\b/i.test(job.title);
-        if (!isContract) return false;
-      } else if (filters.employmentType === 'FULL_TIME') {
-        const isInternOrContract = /\bintern\b|\binternship\b|\bcontract\b/i.test(job.title);
-        if (isInternOrContract && !empLower.includes('full')) return false;
-      }
+      const { jobType } = classifyJobLevel(job);
+      if (jobType !== filters.employmentType) return false;
     }
 
     if (typeof filters.minSalary === 'number' && filters.minSalary > 0) {
@@ -879,10 +872,13 @@ export class JobSourcesService {
       .split(',')
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
-    const categoryIds = (input.categories || []).map((c) => c.trim().toUpperCase()).filter(Boolean);
-    const categoryKeywordGroups = ADMIN_SYNC_ROLE_PRESETS.filter((p) =>
-      categoryIds.includes(p.id),
-    ).map((p) => p.keywords.map((k) => k.toLowerCase()));
+    const categoryIds = new Set<string>();
+    for (const id of input.categories || []) {
+      if (!id.trim()) continue;
+      const category = resolveJobRoleCategory(id);
+      if (!category) throw new BadRequestException(`Unknown job category: ${id}`);
+      categoryIds.add(category.id);
+    }
 
     const locations = (input.location || '')
       .split(',')
@@ -908,7 +904,7 @@ export class JobSourcesService {
     return {
       keywords,
       categoryIds,
-      categoryKeywordGroups,
+      roleQueries: keywords.map((query) => ({ phrases: getRoleSearchVariants(query), terms: getRoleSearchTerms(query) })),
       locations,
       remoteOnly: input.remoteOnly,
       employmentType: input.employmentType,
@@ -956,32 +952,16 @@ export class JobSourcesService {
 
       const filterCtx = this.resolveBulkFilterContext(input);
       const enriched = raw.map((j) => this.enrichNormalizedJob(j));
-      const matched = enriched.filter((j) => this.matchesBulkFilters(j, filterCtx));
-
-      const seenUrls = new Set<string>();
-      const seenCt = new Set<string>();
+      const seen = new Set<string>();
       const uniqueJobs: JobDetails[] = [];
       const maxJobs = Math.min(Math.max(Number(input.maxJobs || 200), 1), 300);
 
-      for (const item of matched) {
-        const urlKey = normalizeCanonicalJobUrl(item.applicationUrl);
-        const ctKey = normalizeCompanyTitleKey(item.companyName, item.title);
-        if ((urlKey && seenUrls.has(urlKey)) || (ctKey && seenCt.has(ctKey))) {
-          continue;
-        }
-        if (urlKey) seenUrls.add(urlKey);
-        if (ctKey) seenCt.add(ctKey);
-        if (uniqueJobs.length < maxJobs) {
-          uniqueJobs.push({
-            ...item,
-            syncGroup: inferSyncGroup(
-              item.title,
-              item.description,
-              input.syncGroup,
-              filterCtx.categoryIds,
-            ),
-          });
-        }
+      for (const item of enriched) {
+        const key = jobPostingKey(item);
+        if ((key && seen.has(key)) || !this.matchesBulkFilters(item, filterCtx)) continue;
+        if (key) seen.add(key);
+        uniqueJobs.push({ ...item, syncGroup: inferSyncGroup(item.title, input.syncGroup, item.metadata) });
+        if (uniqueJobs.length >= maxJobs) break;
       }
 
       const ok = enriched.length > 0;
@@ -1052,9 +1032,11 @@ export class JobSourcesService {
     boardsSucceeded: number;
     fetchedTotal: number;
     matchedCount: number;
+    totalMatched: number;
+    roleBreakdown: Array<{ id: string; label: string; matched: number; included: number }>;
     inBatchDuplicatesRemoved: number;
     jobs: JobDetails[];
-    boardBreakdown: Array<{ platform: string; token: string; company: string; fetched: number; matched: number }>;
+    boardBreakdown: BoardScanResult[];
   }> {
     const upper = input.platform.trim().toUpperCase();
     if (upper === 'INTERNSHALA' || (input.careerUrl || '').toLowerCase().includes('internshala.com')) {
@@ -1091,9 +1073,7 @@ export class JobSourcesService {
         }
       }
     } else if (input.boardTokens && input.boardTokens.length > 0) {
-      for (const rawToken of input.boardTokens) {
-        const clean = rawToken.trim();
-        if (!clean) continue;
+      for (const clean of new Set(input.boardTokens.map((token) => token.trim()).filter(Boolean))) {
         if (clean.toLowerCase().includes('internshala')) {
           throw new BadRequestException('Internshala sync is excluded per admin policy.');
         }
@@ -1112,28 +1092,19 @@ export class JobSourcesService {
     }
 
     const filterCtx = this.resolveBulkFilterContext(input);
-    const { categoryIds } = filterCtx;
-
     const maxJobs = Math.min(Math.max(Number(input.maxJobs || 150), 1), 500);
 
-    const matchedJobs: JobDetails[] = [];
-    const seenUrls = new Set<string>();
-    const seenCompanyTitles = new Set<string>();
+    const grouped = new Map<string, { label: string; jobs: JobDetails[]; included: number }>();
+    const seen = new Set<string>();
     let inBatchDuplicatesRemoved = 0;
-    const boardBreakdown: Array<{
-      platform: string;
-      token: string;
-      company: string;
-      fetched: number;
-      matched: number;
-    }> = [];
+    const boardBreakdown: BoardScanResult[] = [];
     let boardsSucceeded = 0;
     let fetchedTotal = 0;
 
-    // Query boards/scrapers in bounded parallel batches of 6
-    for (let i = 0; i < targets.length; i += 6) {
-      if (matchedJobs.length >= maxJobs) break;
-      const chunk = targets.slice(i, i + 6);
+    // Scan the whole selected source set before applying the result limit.
+    const batchSize = 8;
+    for (let i = 0; i < targets.length; i += batchSize) {
+      const chunk = targets.slice(i, i + batchSize);
       const settled = await Promise.allSettled(
         chunk.map((t) =>
           t.careerUrl
@@ -1150,6 +1121,7 @@ export class JobSourcesService {
               outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)
             }`,
           );
+          boardBreakdown.push({ platform: target.platform, token: target.token, company: target.company, fetched: 0, matched: 0, succeeded: false });
           return;
         }
         boardsSucceeded += 1;
@@ -1160,22 +1132,18 @@ export class JobSourcesService {
 
         let uniqueMatchedForBoard = 0;
         for (const item of filtered) {
-          const urlKey = normalizeCanonicalJobUrl(item.applicationUrl);
-          const ctKey = normalizeCompanyTitleKey(item.companyName, item.title);
-          if ((urlKey && seenUrls.has(urlKey)) || (ctKey && seenCompanyTitles.has(ctKey))) {
+          const key = jobPostingKey(item);
+          if (key && seen.has(key)) {
             inBatchDuplicatesRemoved += 1;
             continue;
           }
-          if (urlKey) seenUrls.add(urlKey);
-          if (ctKey) seenCompanyTitles.add(ctKey);
-
+          if (key) seen.add(key);
           uniqueMatchedForBoard += 1;
-          if (matchedJobs.length < maxJobs) {
-            matchedJobs.push({
-              ...item,
-              syncGroup: inferSyncGroup(item.title, item.description, input.syncGroup, categoryIds),
-            });
-          }
+          const role = classifyJobRole(item.title, item.metadata);
+          const id = role?.id ?? 'OTHER';
+          const group = grouped.get(id) ?? { label: role?.label ?? 'Other', jobs: [], included: 0 };
+          group.jobs.push({ ...item, syncGroup: input.syncGroup?.trim() || role?.label || 'General' });
+          grouped.set(id, group);
         }
 
         boardBreakdown.push({
@@ -1184,8 +1152,28 @@ export class JobSourcesService {
           company: target.company,
           fetched: enriched.length,
           matched: uniqueMatchedForBoard,
+          succeeded: true,
         });
       });
+    }
+
+    const buckets = [...grouped.entries()];
+    const freshest = (job: JobDetails) => Date.parse(job.postedAt || '') || 0;
+    for (const [, group] of buckets) group.jobs.sort((a, b) => freshest(b) - freshest(a));
+    buckets.sort(([idA, a], [idB, b]) =>
+      Number(idA === 'OTHER') - Number(idB === 'OTHER') || freshest(b.jobs[0]) - freshest(a.jobs[0]),
+    );
+    const totalMatched = buckets.reduce((count, [, group]) => count + group.jobs.length, 0);
+    const jobs: JobDetails[] = [];
+    // Take one per family on each pass so busy categories cannot monopolize the preview.
+    for (let round = 0; jobs.length < Math.min(maxJobs, totalMatched); round += 1) {
+      for (const [, group] of buckets) {
+        if (jobs.length === maxJobs) break;
+        const item = group.jobs[round];
+        if (!item) continue;
+        jobs.push(item);
+        group.included += 1;
+      }
     }
 
     return {
@@ -1193,9 +1181,13 @@ export class JobSourcesService {
       boardsScanned: targets.length,
       boardsSucceeded,
       fetchedTotal,
-      matchedCount: matchedJobs.length,
+      matchedCount: jobs.length,
+      totalMatched,
+      roleBreakdown: buckets.map(([id, group]) => ({
+        id, label: group.label, matched: group.jobs.length, included: group.included,
+      })),
       inBatchDuplicatesRemoved,
-      jobs: matchedJobs,
+      jobs,
       boardBreakdown,
     };
   }

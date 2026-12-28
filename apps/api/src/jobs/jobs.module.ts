@@ -29,16 +29,15 @@ import { canUserAccessJob, clampPage } from '../common/job-access';
 import { AdminGuard } from '../auth/admin.guard';
 import { CurrentUser, type AuthenticatedUser } from '../common/current-user.decorator';
 import { ZodValidationPipe } from '../common/zod-validation.pipe';
-import { inferSyncGroup } from '@applypilot/config';
+import { getRoleSearchTerms, getRoleSearchVariants, inferSyncGroup, parseJobFilterTypes, resolveJobRoleCategory } from '@applypilot/config';
 import {
   JobSourcesModule,
   JobSourcesService,
-  normalizeCanonicalJobUrl,
-  normalizeCompanyTitleKey,
+  jobPostingKey,
+  resolveJobWorkMode,
 } from '../job-sources/job-sources.module';
 import { CacheService } from '../common/cache.module';
-import { buildJobFilterWhere, jobLevelData } from './job-filter';
-import { parseJobFilterTypes } from '@applypilot/config';
+import { buildJobFilterWhere, jobClassificationData } from './job-filter';
 import { PrismaService } from '../prisma/prisma.module';
 
 const DEFAULT_EXTENSION_BOARD_TTL_DAYS = 21;
@@ -226,18 +225,11 @@ export class JobsService {
     }
   }
 
-  private buildCanonicalKey(details: JobDetails): string | null {
-    const cleanUrl = normalizeCanonicalJobUrl(details.applicationUrl);
-    if (cleanUrl) return `url:${cleanUrl}`;
-    const ct = normalizeCompanyTitleKey(details.companyName, details.title);
-    if (ct) return `ct:${ct}`;
-    return null;
-  }
-
   private async findExistingDuplicateJob(
     sourceId: string,
-    details: JobDetails,
+    applicationUrl: string,
     canonicalKey: string | null,
+    externalJobId: string | null,
   ) {
     if (canonicalKey) {
       const byCanonical = await this.prisma.job.findFirst({
@@ -247,12 +239,12 @@ export class JobsService {
       if (byCanonical) return byCanonical;
     }
 
-    if (details.externalJobId && this.prisma.job.findUnique) {
+    if (externalJobId && this.prisma.job.findUnique) {
       const byExt = await this.prisma.job.findUnique({
         where: {
           sourceId_externalJobId: {
             sourceId,
-            externalJobId: details.externalJobId,
+            externalJobId,
           },
         },
         include: { source: true },
@@ -261,28 +253,10 @@ export class JobsService {
     }
 
     const byUrl = await this.prisma.job.findFirst({
-      where: { applicationUrl: details.applicationUrl },
+      where: { applicationUrl },
       include: { source: true },
     });
     if (byUrl) return byUrl;
-
-    const cleanCompany = (details.companyName || '').trim();
-    const cleanTitle = (details.title || '').trim();
-    if (
-      cleanCompany &&
-      cleanTitle &&
-      cleanCompany !== 'Company' &&
-      cleanTitle !== 'Application Form'
-    ) {
-      const byCompanyTitle = await this.prisma.job.findFirst({
-        where: {
-          companyName: { equals: cleanCompany, mode: 'insensitive' },
-          title: { equals: cleanTitle, mode: 'insensitive' },
-        },
-        include: { source: true },
-      });
-      if (byCompanyTitle) return byCompanyTitle;
-    }
 
     return null;
   }
@@ -324,14 +298,19 @@ export class JobsService {
       : false;
     const resolvedAts =
       details.atsPlatform || inferAtsPlatformFromUrl(details.applicationUrl) || details.sourcePlatform;
-    const canonicalKey = this.buildCanonicalKey(details);
+    const canonicalKey = jobPostingKey(details);
+    const workMode = resolveJobWorkMode(details);
+    // Several providers share the MANUAL source row, so their external IDs need separate namespaces.
+    const externalJobId = details.externalJobId && details.sourcePlatform === 'MANUAL'
+      ? `${resolvedAts}:${canonicalKey ?? details.externalJobId}`
+      : details.externalJobId ?? null;
     const resolvedSyncGroup =
       details.syncGroup ??
       (details.capturedViaExtension
         ? 'Extension Capture'
-        : inferSyncGroup(details.title, details.description));
+        : inferSyncGroup(details.title, undefined, details.metadata));
 
-    const existing = await this.findExistingDuplicateJob(source.id, details, canonicalKey);
+    const existing = await this.findExistingDuplicateJob(source.id, details.applicationUrl, canonicalKey, externalJobId);
     if (existing) {
       // Non-admin users must never overwrite recruiter-owned or unapproved jobs or flip board visibility.
       if (!isAdminActor && (existing.recruiterUserId || existing.approvalStatus !== 'APPROVED')) {
@@ -347,6 +326,11 @@ export class JobsService {
             ? nextExpiry.getTime() > now.getTime()
             : true
           : existing.isBoardActive;
+      const priorMetadata = existing.metadata && typeof existing.metadata === 'object' && !Array.isArray(existing.metadata)
+        ? existing.metadata
+        : {};
+      const incomingMetadata = Object.fromEntries(Object.entries(details.metadata ?? {}).filter(([, value]) => value != null));
+      const refreshedMetadata = { ...priorMetadata, ...incomingMetadata };
       const updated = await this.prisma.job.update({
         where: { id: existing.id },
         data: {
@@ -357,13 +341,15 @@ export class JobsService {
           ...(isAdminActor && details.location ? { location: details.location } : {}),
           ...(isAdminActor && details.employmentType ? { employmentType: details.employmentType } : {}),
           ...(isAdminActor
-            ? jobLevelData({
+            ? jobClassificationData({
                 title: details.title && details.title !== 'Application Form' ? details.title : existing.title,
                 description: details.description || existing.description,
                 employmentType: details.employmentType || existing.employmentType,
+                metadata: refreshedMetadata,
               })
             : {}),
-          ...(isAdminActor && details.workMode ? { workMode: details.workMode } : {}),
+          ...(isAdminActor && workMode ? { workMode } : {}),
+          ...(isAdminActor && Object.keys(incomingMetadata).length ? { metadata: refreshedMetadata as Prisma.InputJsonValue } : {}),
           ...(isAdminActor && details.salaryMin !== undefined ? { salaryMin: details.salaryMin } : {}),
           ...(isAdminActor && details.salaryMax !== undefined ? { salaryMax: details.salaryMax } : {}),
           atsPlatform: existing.atsPlatform || resolvedAts,
@@ -391,36 +377,46 @@ export class JobsService {
       baseMetadata.capturedByUserId = opts.actorUserId;
     }
 
-    const created = await this.prisma.job.create({
-      data: {
-        sourceId: source.id,
-        externalJobId: details.externalJobId ?? null,
-        companyName: details.companyName,
-        title: details.title,
-        description: details.description,
-        location: details.location ?? null,
-        employmentType: details.employmentType ?? null,
-        ...jobLevelData({ title: details.title, description: details.description, employmentType: details.employmentType }),
-        workMode: details.workMode ?? null,
-        salaryMin: details.salaryMin ?? null,
-        salaryMax: details.salaryMax ?? null,
-        currency: details.currency ?? null,
-        applicationUrl: details.applicationUrl,
-        atsPlatform: resolvedAts,
-        syncGroup: resolvedSyncGroup,
-        canonicalKey,
-        approvalStatus: isAdminActor ? 'APPROVED' : 'PENDING_APPROVAL',
-        postedAt: details.postedAt ? new Date(details.postedAt) : now,
-        expiresAt: parsedExpiresAt,
-        isBoardActive,
-        communityFillCount: details.capturedViaExtension ? 1 : 0,
-        lastFilledAt: details.capturedViaExtension ? now : null,
-        metadata: baseMetadata as Prisma.InputJsonValue,
-      },
-      include: { source: true },
-    });
-    if (isBoardActive) this.boardEpoch += 1;
-    return { job: created, inserted: true, duplicateSkipped: false };
+    try {
+      const created = await this.prisma.job.create({
+        data: {
+          sourceId: source.id,
+          externalJobId,
+          companyName: details.companyName,
+          title: details.title,
+          description: details.description,
+          location: details.location ?? null,
+          employmentType: details.employmentType ?? null,
+          ...jobClassificationData(details),
+          workMode: workMode ?? null,
+          salaryMin: details.salaryMin ?? null,
+          salaryMax: details.salaryMax ?? null,
+          currency: details.currency ?? null,
+          applicationUrl: details.applicationUrl,
+          atsPlatform: resolvedAts,
+          syncGroup: resolvedSyncGroup,
+          canonicalKey,
+          approvalStatus: isAdminActor ? 'APPROVED' : 'PENDING_APPROVAL',
+          postedAt: details.postedAt ? new Date(details.postedAt) : now,
+          expiresAt: parsedExpiresAt,
+          isBoardActive,
+          communityFillCount: details.capturedViaExtension ? 1 : 0,
+          lastFilledAt: details.capturedViaExtension ? now : null,
+          metadata: baseMetadata as Prisma.InputJsonValue,
+        },
+        include: { source: true },
+      });
+      if (isBoardActive) this.boardEpoch += 1;
+      return { job: created, inserted: true, duplicateSkipped: false };
+    } catch (err) {
+      if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== 'P2002') throw err;
+      const duplicate = await this.findExistingDuplicateJob(source.id, details.applicationUrl, canonicalKey, externalJobId);
+      if (!duplicate) throw err;
+      if (!isAdminActor && !canUserAccessJob(duplicate, opts?.actorUserId, opts?.actorRole)) {
+        throw new NotFoundException('Job not found');
+      }
+      return { job: duplicate, inserted: false, duplicateSkipped: true };
+    }
   }
 
   /**
@@ -482,7 +478,15 @@ export class JobsService {
           lastFilledAt: now,
           ...(input.location && !existing.location ? { location: input.location } : {}),
           ...(input.employmentType && !existing.employmentType
-            ? { employmentType: input.employmentType }
+            ? {
+                employmentType: input.employmentType,
+                ...jobClassificationData({
+                  title: existing.title,
+                  description: existing.description,
+                  employmentType: input.employmentType,
+                  metadata: existing.metadata,
+                }),
+              }
             : {}),
           ...(input.workMode && !existing.workMode ? { workMode: input.workMode } : {}),
         },
@@ -522,6 +526,7 @@ export class JobsService {
     location?: string;
     sourceType?: string;
     atsPlatform?: string;
+    roleCategory?: string;
     workMode?: string;
     employmentType?: string;
     /** Comma list of INTERNSHIP, FRESHER, FULL_TIME. Empty means every type. */
@@ -541,13 +546,26 @@ export class JobsService {
 
     if (params.q?.trim()) {
       const q = params.q.trim();
+      const roleTerms = getRoleSearchTerms(q);
       conditions.push({
         OR: [
           { title: { contains: q, mode: 'insensitive' } },
           { companyName: { contains: q, mode: 'insensitive' } },
           { description: { contains: q, mode: 'insensitive' } },
+          ...getRoleSearchVariants(q).map((title) => ({ searchTitle: { contains: title } })),
+          ...(roleTerms.length ? [{
+            AND: roleTerms.map((terms) => ({
+              OR: terms.map((title) => ({ searchTitle: { contains: title } })),
+            })),
+          }] : []),
         ],
       });
+    }
+    if (params.roleCategory?.trim()) {
+      const value = params.roleCategory.trim().toUpperCase();
+      const role = resolveJobRoleCategory(value);
+      if (!role && value !== 'OTHER') throw new BadRequestException(`Unknown job category: ${value}`);
+      conditions.push({ roleCategory: role?.id ?? null });
     }
     if (params.location?.trim()) {
       conditions.push({ location: { contains: params.location.trim(), mode: 'insensitive' } });
@@ -591,6 +609,7 @@ export class JobsService {
     location?: string;
     sourceType?: string;
     atsPlatform?: string;
+    roleCategory?: string;
     workMode?: string;
     employmentType?: string;
     /** Comma list of INTERNSHIP, FRESHER, FULL_TIME. Empty means every type. */
@@ -648,6 +667,7 @@ export class JobsService {
     location?: string;
     sourceType?: string;
     atsPlatform?: string;
+    roleCategory?: string;
     workMode?: string;
     employmentType?: string;
     /** Comma list of INTERNSHIP, FRESHER, FULL_TIME. Empty means every type. */
@@ -731,7 +751,7 @@ export class JobsService {
     try {
       const jobs = await this.jobSources.fetchPublicBoard(sourceType, boardToken, companyName);
       const saved = [];
-      for (const job of jobs.slice(0, 50)) {
+      for (const job of jobs) {
         saved.push(await this.upsertNormalizedJob(job));
       }
       return { syncedCount: saved.length, jobs: saved };
@@ -754,7 +774,7 @@ export class JobsService {
       const saved = [];
       let insertedCount = 0;
       let duplicateSkippedCount = 0;
-      for (const job of jobs.slice(0, 50)) {
+      for (const job of jobs) {
         const res = await this.upsertNormalizedJobWithStatus({
           ...job,
           ...(input.syncGroup?.trim() ? { syncGroup: input.syncGroup.trim() } : {}),
@@ -807,8 +827,7 @@ export class JobsService {
   async saveScrapedJobs(jobs: JobDetails[], syncGroup?: string) {
     let insertedCount = 0;
     let duplicateSkippedCount = 0;
-    const seenUrls = new Set<string>();
-    const seenCt = new Set<string>();
+    const seen = new Set<string>();
 
     for (const job of jobs.slice(0, 500)) {
       if (
@@ -817,14 +836,12 @@ export class JobsService {
       ) {
         continue;
       }
-      const urlKey = normalizeCanonicalJobUrl(job.applicationUrl);
-      const ctKey = normalizeCompanyTitleKey(job.companyName, job.title);
-      if ((urlKey && seenUrls.has(urlKey)) || (ctKey && seenCt.has(ctKey))) {
+      const key = jobPostingKey(job);
+      if (key && seen.has(key)) {
         duplicateSkippedCount += 1;
         continue;
       }
-      if (urlKey) seenUrls.add(urlKey);
-      if (ctKey) seenCt.add(ctKey);
+      if (key) seen.add(key);
 
       const res = await this.upsertNormalizedJobWithStatus({
         ...job,
@@ -872,6 +889,8 @@ export class JobsService {
         boardsSucceeded: bulk.boardsSucceeded,
         fetchedTotal: bulk.fetchedTotal,
         matchedCount: bulk.matchedCount,
+        totalMatched: bulk.totalMatched,
+        roleBreakdown: bulk.roleBreakdown,
         syncedCount: insertedCount,
         insertedCount,
         duplicateSkippedCount,
@@ -1104,12 +1123,14 @@ export class JobsController {
     @Query('sort') sort?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('roleCategory') roleCategory?: string,
   ) {
     return this.jobsService.list({
       q,
       location,
       sourceType,
       atsPlatform,
+      roleCategory,
       workMode,
       employmentType,
       jobTypes,
@@ -1137,12 +1158,14 @@ export class JobsController {
     @Query('sort') sort?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('roleCategory') roleCategory?: string,
   ) {
     return this.jobsService.getBoard({
       q,
       location,
       sourceType,
       atsPlatform,
+      roleCategory,
       workMode,
       employmentType,
       jobTypes,
@@ -1208,6 +1231,7 @@ export class JobsController {
       location?: string;
       sourceType?: string;
       atsPlatform?: string;
+      roleCategory?: string;
       workMode?: string;
       employmentType?: string;
       jobTypes?: string;

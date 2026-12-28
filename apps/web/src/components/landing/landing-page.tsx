@@ -145,7 +145,7 @@ function Features() {
                 <h3 className="lp-display">{g.title}</h3>
                 <p>{g.intro}</p>
               </div>
-              <ul className={g.items.length % 3 === 1 ? 'is-four' : undefined}>
+              <ul>
                 {g.items.map((f) => (
                   <li key={f.id} data-play="" data-stop="">
                     <FeatureArt id={f.id} />

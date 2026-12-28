@@ -1,8 +1,15 @@
 import type { Prisma } from '@prisma/client';
-import { type JobFilter, classifyJobLevel } from '@applypilot/config';
+import { type JobFilter, classifyJobLevel, classifyJobRole, normalizeJobTitle } from '@applypilot/config';
 
-/** Columns stored on every job so the job-type / experience filter can run in SQL. */
-export function jobLevelData(input: { title: string; description?: string | null; employmentType?: string | null }) {
+interface JobClassificationInput {
+  title: string;
+  description?: string | null;
+  employmentType?: string | null;
+  metadata?: unknown;
+}
+
+/** Derived columns used by matching and the board's employment and experience filters. */
+export function jobLevelData(input: JobClassificationInput) {
   const info = classifyJobLevel(input);
   return {
     jobType: info.jobType,
@@ -10,6 +17,15 @@ export function jobLevelData(input: { title: string; description?: string | null
     minExperience: info.minYears,
     maxExperience: info.maxYears,
     fresherFriendly: info.fresherFriendly,
+  };
+}
+
+/** Includes the search and role columns when saving a posting. */
+export function jobClassificationData(input: JobClassificationInput) {
+  return {
+    ...jobLevelData(input),
+    searchTitle: normalizeJobTitle(input.title),
+    roleCategory: classifyJobRole(input.title, input.metadata)?.id ?? null,
   };
 }
 

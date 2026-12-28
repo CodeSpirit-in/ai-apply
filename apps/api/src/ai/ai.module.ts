@@ -29,6 +29,7 @@ import {
 import { type CaptchaSolveInput, type CaptchaSolveResult, solveCaptchaWithGemini } from './captcha-solver';
 import { type AnswerContext, answerQuestion, classifyQuestion, isLongType, resolveField, validateOption } from './quality/answer-engine';
 import { findSimilar, normalizeQuestion } from './quality/answer-bank';
+import { isStudyField } from '@applypilot/ats-adapters';
 import { buildFactBank, rankFacts, renderFacts, renderIdentity } from './quality/fact-bank';
 import { dropPrivateLines, digestContext } from './quality/outreach-context';
 import { parseJsonLoose } from './quality/pipeline';
@@ -294,20 +295,10 @@ export class AIService {
     profileId: string,
     opts: { resumeId?: string; jobId?: string; job?: { title?: string; company?: string; description?: string } } = {},
   ): Promise<AnswerContext & { resumeText: string | null }> {
-    const select = { parsedText: true, parsedData: true } as const;
-    const pickResume = async () => {
-      if (opts.resumeId) return this.prisma.resume.findFirst({ where: { id: opts.resumeId, userId }, select });
-      // No resume named: the one tailored for this job says most about it, then the default one.
-      const [tailored, standard] = await Promise.all([
-        opts.jobId ? this.prisma.resume.findFirst({ where: { userId, jobId: opts.jobId, kind: 'TAILORED' }, orderBy: { createdAt: 'desc' }, select }) : null,
-        this.prisma.resume.findFirst({ where: { userId, isDefault: true }, select }),
-      ]);
-      return tailored ?? standard;
-    };
     const [provider, profile, resume] = await Promise.all([
       this.getProviderForUser(userId),
       this.profilesService.getById(userId, profileId) as unknown as Promise<CandidateProfileDto>,
-      pickResume(),
+      this.pickWritingResume(userId, profileId, opts.resumeId, opts.jobId),
     ]);
     const bank = buildFactBank({
       profile,
@@ -323,7 +314,7 @@ export class AIService {
       where: { userId },
       orderBy: { updatedAt: 'desc' },
       take: 200,
-      select: { id: true, question: true, normalizedQuestion: true, questionType: true, answer: true, useCount: true, companyName: true },
+      select: { id: true, question: true, normalizedQuestion: true, questionType: true, answer: true, useCount: true, companyName: true, jobTitle: true },
     });
   }
 
@@ -346,6 +337,8 @@ export class AIService {
       resumeId?: string;
       question: string;
       questionType?: string;
+      jobTitle?: string;
+      companyName?: string;
       jobDescription?: string;
       applicationId?: string;
       options?: string[];
@@ -353,7 +346,11 @@ export class AIService {
     },
   ) {
     const [job, base, approved] = await Promise.all([
-      this.jobContext(userId, input.jobId, { description: input.jobDescription }),
+      this.jobContext(userId, input.jobId, {
+        title: sanitizeUntrusted(input.jobTitle, 200).text || undefined,
+        company: sanitizeUntrusted(input.companyName, 200).text || undefined,
+        description: input.jobDescription ? sanitizeUntrusted(input.jobDescription, 12000).text : undefined,
+      }),
       this.loadWritingContext(userId, input.profileId, { resumeId: input.resumeId, jobId: input.jobId }),
       this.approvedAnswers(userId),
     ]);
@@ -365,7 +362,7 @@ export class AIService {
 
     // Long-form questions: the v2 engine (type-aware, grounded, human). Reuse approved answers as a starting point.
     if (isLongType(kind)) {
-      const similar = findSimilar(approved, question, kind, { company: job.company });
+      const similar = findSimilar(approved, question, kind, { company: job.company, title: job.title });
       // The judge is a second model call, so it runs only when asked for; the free checks run every time.
       const useJudge = process.env.AI_JUDGE_ANSWERS === '1';
       const res = await answerQuestion(q, {
@@ -460,7 +457,7 @@ export class AIService {
       screenText: input.screenText,
       useJudge: false,
       recentAnswers: approved.slice(0, 5).map((a) => a.answer),
-      findApproved: (question, type) => findSimilar(approved, question, type, { company: job.company }),
+      findApproved: (question, type) => findSimilar(approved, question, type, { company: job.company, title: job.title }),
     };
     const filled = await mapFormFields(fields, ctx, { fastOnly: input.fastOnly });
 
@@ -522,17 +519,21 @@ export class AIService {
     this.optionCache.set(key, { at: Date.now(), value });
   }
 
-  private async pickResumeForOptions(userId: string, resumeId?: string, jobId?: string) {
+  private async pickWritingResume(userId: string, profileId?: string, resumeId?: string, jobId?: string) {
     if (!this.prisma.resume?.findFirst) return null;
     const select = { id: true, parsedText: true, parsedData: true } as const;
+    const scope = profileId ? { userId, OR: [{ profileId }, { profileId: null }] } : { userId };
     if (resumeId) {
-      return this.prisma.resume.findFirst({ where: { id: resumeId, userId }, select });
+      return this.prisma.resume.findFirst({ where: { ...scope, id: resumeId }, select });
     }
     const [tailored, standard] = await Promise.all([
       jobId
-        ? this.prisma.resume.findFirst({ where: { userId, jobId, kind: 'TAILORED' }, orderBy: { createdAt: 'desc' }, select })
+        ? this.prisma.resume.findFirst({ where: { ...scope, jobId, kind: 'TAILORED' }, orderBy: { createdAt: 'desc' }, select })
         : null,
-      this.prisma.resume.findFirst({ where: { userId, isDefault: true }, select }),
+      this.prisma.resume.findFirst({
+        where: { ...scope, kind: { not: 'TAILORED' } },
+        orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }], select,
+      }),
     ]);
     return tailored ?? standard;
   }
@@ -556,12 +557,12 @@ export class AIService {
 
     // Most dropdowns only spell a known value differently: no model, no database.
     const direct = desired ? validateOption(desired, clean) : null;
-    if (direct) return { selectedOption: asOnPage(direct), provider: 'rules', model: 'rules' };
+    if (direct || (desired && isStudyField(label))) return { selectedOption: asOnPage(direct), provider: 'rules', model: 'rules' };
 
     const [provider, profile, resume] = await Promise.all([
       this.getProviderForUser(userId),
       input.profileId ? (this.profilesService.getById(userId, input.profileId) as unknown as Promise<CandidateProfileDto>) : undefined,
-      input.profileId || input.resumeId ? this.pickResumeForOptions(userId, input.resumeId, input.jobId) : null,
+      input.profileId || input.resumeId ? this.pickWritingResume(userId, input.profileId, input.resumeId, input.jobId) : null,
     ]);
     const resumeText = resume?.parsedText ?? null;
     const resumeData = resume?.parsedData ?? null;
@@ -571,7 +572,7 @@ export class AIService {
     if (
       known &&
       !known.needsAi &&
-      (known.type === 'consent' || known.type === 'eeo' || known.type === 'yes_no' || (!desired && !resumeText && !resumeData))
+      (known.ambiguousStudy || known.type === 'consent' || known.type === 'eeo' || known.type === 'yes_no' || (!desired && !resumeText && !resumeData))
     ) {
       return { selectedOption: null, provider: 'rules', model: 'rules' };
     }
@@ -614,7 +615,7 @@ export class AIService {
     const [provider, profile, resume] = await Promise.all([
       this.getProviderForUser(userId),
       input.profileId ? (this.profilesService.getById(userId, input.profileId) as unknown as Promise<CandidateProfileDto>) : undefined,
-      input.profileId || input.resumeId ? this.pickResumeForOptions(userId, input.resumeId, input.jobId) : null,
+      input.profileId || input.resumeId ? this.pickWritingResume(userId, input.profileId, input.resumeId, input.jobId) : null,
     ]);
     const resumeText = resume?.parsedText ?? null;
     const resumeData = resume?.parsedData ?? null;
@@ -641,7 +642,7 @@ export class AIService {
       const asOnPage = (val: string | null | undefined) => (val ? (options[clean.indexOf(val)] ?? null) : null);
 
       const direct = desired ? validateOption(desired, clean) : null;
-      if (direct) {
+      if (direct || (desired && isStudyField(label))) {
         results[i] = asOnPage(direct);
         continue;
       }
@@ -654,7 +655,7 @@ export class AIService {
       if (
         known &&
         !known.needsAi &&
-        (known.type === 'consent' || known.type === 'eeo' || known.type === 'yes_no' || (!desired && !resumeText && !resumeData))
+        (known.ambiguousStudy || known.type === 'consent' || known.type === 'eeo' || known.type === 'yes_no' || (!desired && !resumeText && !resumeData))
       ) {
         results[i] = null;
         continue;
@@ -751,7 +752,7 @@ export class AIService {
     const question = sanitizeUntrusted(input.question, 1500).text;
     const type = input.questionType || classifyQuestion({ label: question, fieldType: 'textarea' });
     const normalizedQuestion = normalizeQuestion(question, input.companyName);
-    const existing = await this.prisma.answerBankEntry.findFirst({ where: { userId, normalizedQuestion, companyName: input.companyName ?? null } });
+    const existing = await this.prisma.answerBankEntry.findFirst({ where: { userId, normalizedQuestion, companyName: input.companyName ?? null, jobTitle: input.jobTitle ?? null } });
     if (existing) {
       return this.prisma.answerBankEntry.update({ where: { id: existing.id }, data: { answer: input.answer, questionType: type, jobTitle: input.jobTitle ?? existing.jobTitle } });
     }
@@ -963,6 +964,8 @@ export class AIController {
       resumeId?: string;
       question: string;
       questionType?: string;
+      jobTitle?: string;
+      companyName?: string;
       jobDescription?: string;
       applicationId?: string;
       options?: string[];

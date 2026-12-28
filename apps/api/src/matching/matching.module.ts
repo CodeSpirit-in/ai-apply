@@ -25,7 +25,7 @@ import { CacheService } from '../common/cache.module';
 import { canUserAccessJob } from '../common/job-access';
 import { ZodValidationPipe } from '../common/zod-validation.pipe';
 import { CurrentUser, type AuthenticatedUser } from '../common/current-user.decorator';
-import { type JobFilter, parseJobFilterTypes } from '@applypilot/config';
+import { type JobFilter, classifyJobRole, parseJobFilterTypes } from '@applypilot/config';
 import { buildJobFilterWhere } from '../jobs/job-filter';
 import { PrismaService } from '../prisma/prisma.module';
 import { ProfilesModule, ProfilesService } from '../profiles/profiles.module';
@@ -131,17 +131,14 @@ export class MatchingService {
   }
 
   async loadCandidate(userId: string, profileId?: string) {
-    const [profiles, resume] = await Promise.all([
-      this.profilesService.list(userId),
-      // The default resume, else the newest one the user uploaded; one tailored to a single job is a last resort.
-      this.prisma.resume.findFirst({
-        where: { userId, parseStatus: { not: 'FAILED' } },
-        orderBy: [{ isDefault: 'desc' }, { kind: 'asc' }, { createdAt: 'desc' }],
-        select: { parsedData: true },
-      }),
-    ]);
+    const profiles = await this.profilesService.list(userId);
     const profile = profileId ? profiles.find((p) => p.id === profileId) : (profiles.find((p) => p.isDefault) ?? profiles[0]);
     if (!profile) return null;
+    const resume = await this.prisma.resume.findFirst({
+      where: { userId, OR: [{ profileId: profile.id }, { profileId: null }], parseStatus: { not: 'FAILED' } },
+      orderBy: [{ isDefault: 'desc' }, { kind: 'asc' }, { createdAt: 'desc' }],
+      select: { parsedData: true },
+    });
     const parsed = (resume?.parsedData ?? null) as Partial<ParsedResumeData> | null;
     return {
       profile,
@@ -312,14 +309,17 @@ export class MatchingService {
   private async candidatePool(where: Prisma.JobWhereInput[], roles: string[]): Promise<Job[]> {
     const orderBy: Prisma.JobOrderByWithRelationInput[] = [{ postedAt: { sort: 'desc', nulls: 'last' } }, { createdAt: 'desc' }];
     const terms = titleSearchTerms(roles, roleFamiliesOf);
+    const roleFilters: Prisma.JobWhereInput[] = terms.map((t) => ({ title: { contains: t, mode: 'insensitive' } }));
+    const categories = [...new Set(roles.map((role) => classifyJobRole(role)?.id).filter((id): id is string => !!id))];
+    if (categories.length) roleFilters.push({ roleCategory: { in: categories } });
     // Descriptions are most of the row size and are usually cached already, so they are fetched separately.
     const query = { include: { source: true }, omit: { description: true }, orderBy } as const;
     const [newest, byRole] = await Promise.all([
       this.prisma.job.findMany({ ...query, where: { AND: where }, take: POOL_NEWEST }),
-      terms.length
+      roleFilters.length
         ? this.prisma.job.findMany({
             ...query,
-            where: { AND: [...where, { OR: terms.map((t) => ({ title: { contains: t, mode: 'insensitive' as const } })) }] },
+            where: { AND: [...where, { OR: roleFilters }] },
             take: POOL_ROLE_MATCH,
           })
         : Promise.resolve([]),

@@ -53,7 +53,10 @@ const GENDERS: string[][] = [
   ['female', 'woman', 'f'],
 ];
 const FIELDS_OF_STUDY: RegExp[] = [
-  /\bcomputer\s*(science|sc\b|engineering|applications?)|^c\.?s\.?e?\.?$|\bcse\b/i,
+  /\bcomputer\s*(?:science|sc\.?)\s*(?:(?:and|&)\s*)?eng(?:g|ineering)?\b|\bc\.?s\.?e\b/i,
+  /\bcomputer\s*(?:science|sc)\b|^c\.?s\.?$/i,
+  /\bcomputer\s*eng(?:g|ineering)?\b/i,
+  /\bcomputer\s*applications?\b/i,
   /\binformation\s*technology\b|^i\.?t\.?$/i,
   /\belectronics?\s*(and|&)?\s*(tele)?communications?|^ece$|^e\s*&\s*tc$|^extc$/i,
   /\belectrical\s*(and|&)?\s*electronics?|^eee$/i,
@@ -165,6 +168,9 @@ function optionMatchesNumber(option: string, n: number, unitScale: 'raw' | 'days
 }
 
 const DEGREE_EQUIV: Array<[RegExp, RegExp]> = [
+  ...[/\b(b\.?\s*tech|bachelor of technology)\b/i, /\b(b\.?\s*e|bachelor of engineering)\b/i,
+    /\b(m\.?\s*tech|master of technology)\b/i, /\b(m\.?\s*e|master of engineering)\b/i]
+    .map((re): [RegExp, RegExp] => [new RegExp('^' + re.source, 'i'), re]),
   [/^(b\.?\s*tech|b\.?\s*e\.?|bachelor of technology|bachelor of engineering)\b/i, /\b(b\.?\s*tech|b\.?\s*e\.?|bachelor of technology|bachelor of engineering)\b/i],
   [/^(m\.?\s*tech|m\.?\s*e\.?|master of technology|master of engineering)\b/i, /\b(m\.?\s*tech|m\.?\s*e\.?|master of technology|master of engineering)\b/i],
   [/^(mca|master of computer applications?)\b/i, /\b(mca|master of computer applications?)\b/i],
@@ -257,10 +263,19 @@ export function validateOption(value: string | null | undefined, options?: strin
     const hit = group && options.find((o) => group.includes(clean(o)));
     if (hit) return hit;
   }
-  for (const re of FIELDS_OF_STUDY) {
-    if (!re.test(norm)) continue;
-    const hit = options.find((o) => re.test(o.trim()));
-    if (hit) return hit;
+  const field = FIELDS_OF_STUDY.findIndex((re) => re.test(norm));
+  if (field >= 0) {
+    // Prefer the full discipline. CS and CSE are common fallbacks for each other on short lists.
+    const choices = options.map((option) => ({ option, group: FIELDS_OF_STUDY.findIndex((re) => re.test(option.trim())) }))
+      .filter(({ option, group }) => {
+        if (group !== 0 && group !== 1) return true;
+        // "CSE (AI)" claims a specialization. A generic CSE profile cannot establish that.
+        const qualifier = option.trim().replace(FIELDS_OF_STUDY[group], '').replace(/\b(?:cse|cs)\b/gi, '').replace(/[^a-z0-9]/gi, '');
+        return !qualifier;
+      });
+    const exact = choices.filter((c) => c.group === field);
+    const hits = exact.length || field > 1 ? exact : choices.filter((c) => c.group === 1 - field);
+    return hits.length === 1 ? hits[0].option : null;
   }
 
   // One option that contains the value as whole words, or the other way round. Two candidates means we do not know.

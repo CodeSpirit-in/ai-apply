@@ -1,4 +1,4 @@
-import { MATCH_WEIGHTS, classifyJobLevel, extractExperienceYears } from '@applypilot/config';
+import { MATCH_WEIGHTS, classifyJobLevel, classifyJobRole, extractExperienceYears } from '@applypilot/config';
 import type {
   CandidatePreferences,
   MatchConfidence,
@@ -70,22 +70,52 @@ export function isRealRole(text: string | null | undefined): boolean {
   return roleFamiliesOf(text).length > 0 || titleTokens(text).some((t) => !NOT_A_ROLE.has(t));
 }
 
+// Compare only like qualifiers. "Java" and "backend" describe different aspects of a job.
+const DISCIPLINES: Record<string, RegExp[]> = {
+  INDUSTRIAL: [/\bcivil\b/i, /\bmechanical\b/i, /\belectrical\b/i, /\bchemical\b/i],
+  HEALTH_SCIENCE: [/\bnurs(?:e|ing)\b/i, /\b(?:doctor|physician)\b/i, /\bpharmacist\b/i, /\blab technician\b/i, /\bphysiotherapist\b/i],
+  DESIGN: [/\b(?:ux|ui|product design\w*|user experience)\b/i, /\bgraphic\b/i, /\bmotion\b/i],
+  SOFTWARE: [/\bjava\b/i, /\bpython\b/i, /\b(?:typescript|javascript)\b/i, /\b(?:go|golang)\b/i, /\bphp\b/i, /\bruby\b/i, /(?:\.net\b|\bc#)/i],
+};
+
+// Precompute once per title, outside the candidate x job scoring loop.
+function roleFocus(title: string) {
+  const category = classifyJobRole(title)?.id;
+  const disciplines = (DISCIPLINES[category ?? ''] ?? []).filter((r) => r.test(title));
+  const specialities = new Set<string>();
+  if (/\bback[- ]?end\b/i.test(title)) specialities.add('backend');
+  if (/\bfront[- ]?end\b/i.test(title)) specialities.add('frontend');
+  if (/\bfull[- ]?stack\b/i.test(title)) {
+    specialities.add('backend');
+    specialities.add('frontend');
+  }
+  if (/\bandroid\b/i.test(title)) specialities.add('android');
+  if (/\bios\b/i.test(title)) specialities.add('ios');
+  if (category === 'MOBILE' && !specialities.size) specialities.add('mobile');
+  return { category, specialities, disciplines };
+}
+
 interface TargetRole {
   name: string;
   lower: string;
   tokens: string[];
   families: string[];
+  focus: ReturnType<typeof roleFocus>;
 }
 
 function prepareTargets(targetRoles: string[], designation?: string | null): TargetRole[] {
   const targets = targetRoles.filter((r) => r.trim());
   if (!targets.length && isRealRole(designation)) targets.push(designation as string);
-  return targets.map((name) => ({ name, lower: name.toLowerCase().trim(), tokens: titleTokens(name), families: roleFamiliesOf(name) }));
+  return targets.map((name) => ({
+    name, lower: name.toLowerCase().trim(),
+    tokens: titleTokens(name).filter((x) => !/^(engineer|developer|manager|analyst|specialist|executive|consultant|officer|assistant)$/.test(x)),
+    families: roleFamiliesOf(name), focus: roleFocus(name),
+  }));
 }
 
 const TECH_ROLE_FAMILIES = ['software', 'data', 'devops', 'qa', 'security'];
 
-function scoreRoleFor(targets: TargetRole[], title: string, jobTokens: Set<string>, jobFamilies: string[], techCandidate = false) {
+function scoreRoleFor(targets: TargetRole[], title: string, jobTokens: Set<string>, jobFamilies: string[], focus: ReturnType<typeof roleFocus>, techCandidate = false) {
   if (!targets.length) {
     // No role stated: a technical skill list still says that an HR or sales opening is unlikely to be wanted.
     const offField = techCandidate && jobFamilies.length > 0 && !jobFamilies.some((f) => TECH_ROLE_FAMILIES.includes(f));
@@ -95,11 +125,29 @@ function scoreRoleFor(targets: TargetRole[], title: string, jobTokens: Set<strin
   let bestNote = '';
   for (const t of targets) {
     let s: number;
-    if (t.lower && mentions(title, t.lower)) {
+    const sameCategory = t.focus.category && t.focus.category === focus.category;
+    const related = t.families.some((f) => jobFamilies.includes(f));
+    const sharedFocus = [...t.focus.specialities].some((f) => focus.specialities.has(f));
+    const mobile = sameCategory && focus.category === 'MOBILE';
+    const anyMobile = mobile && (focus.specialities.has('mobile') || t.focus.specialities.has('mobile'));
+    const differentDiscipline = sameCategory && t.focus.disciplines.length && focus.disciplines.length &&
+      !t.focus.disciplines.some((d) => focus.disciplines.includes(d));
+    if (differentDiscipline) {
+      s = focus.category === 'SOFTWARE' || focus.category === 'DESIGN' ? 48 : 22;
+    } else if (t.focus.specialities.size && focus.specialities.size && !sharedFocus && !anyMobile) {
+      s = 27;
+    } else if (t.focus.category && focus.category && !sameCategory && !sharedFocus) {
+      // A generic software target can include mobile. A data analyst and a data engineer are adjacent.
+      const generalSoftware = /^(?:software (?:engineer|developer|engineering)|sde|swe)$/.test(t.lower);
+      s = generalSoftware && focus.category === 'MOBILE' ? 72 : related ? 48 : 18;
+    } else if (t.lower && mentions(title, t.lower)) {
       s = 100;
+    } else if (sharedFocus && t.focus.specialities.size === focus.specialities.size && (sameCategory || related)) {
+      s = 95;
     } else {
       const overlap = t.tokens.length ? t.tokens.filter((x) => jobTokens.has(x)).length / t.tokens.length : 0;
-      if (t.families.some((f) => jobFamilies.includes(f))) s = 72 + Math.round(overlap * 24);
+      if (t.focus.specialities.size && !sharedFocus && !anyMobile && (related || sameCategory)) s = 58;
+      else if (sameCategory || related) s = 72 + Math.round(overlap * 24);
       else if (overlap > 0) s = 35 + Math.round(overlap * 40);
       else if (!jobFamilies.length) s = 45;
       // Both fields are known and differ: a real mismatch. An unrecognised target is only a likely one.
@@ -123,6 +171,7 @@ export function scoreRole(params: {
     params.jobTitle.toLowerCase(),
     new Set(titleTokens(params.jobTitle)),
     roleFamiliesOf(params.jobTitle),
+    roleFocus(params.jobTitle),
   );
 }
 
@@ -531,6 +580,7 @@ export interface JobFeatures {
   descriptionLength: number;
   titleLower: string;
   titleTokens: Set<string>;
+  focus: ReturnType<typeof roleFocus>;
   families: string[];
   skills: JdSkills;
   level: JobLevelColumns;
@@ -569,6 +619,7 @@ export function jobFeatures(job: ScorableJob): JobFeatures {
     descriptionLength: description.trim().length,
     titleLower: job.title.toLowerCase(),
     titleTokens: new Set(titleTokens(job.title)),
+    focus: roleFocus(job.title),
     families,
     skills: extractJdSkills(job.title, description, families),
     level: { jobType: level.jobType, careerLevel: level.careerLevel, minExperience: level.minExperience, maxExperience: level.maxExperience, fresherFriendly: level.fresherFriendly },
@@ -634,7 +685,7 @@ export function scorePrepared(candidate: PreparedCandidate, job: Omit<ScorableJo
   const { isInternship, scam, companyType } = features;
 
   const skills = scoreSkillsFor(candidate.skills, features.skills, features.lowerText);
-  const role = scoreRoleFor(candidate.targets, features.titleLower, features.titleTokens, features.families, candidate.technical);
+  const role = scoreRoleFor(candidate.targets, features.titleLower, features.titleTokens, features.families, features.focus, candidate.technical);
   const exp = scoreExperience({ candidateYears: candidate.years, jobDescription: '', level: features.level });
   const loc = scoreLocationFor(candidate.location, features.place);
   const fresh = scoreFreshness(job.postedAt, job.createdAt, now);
@@ -655,7 +706,6 @@ export function scorePrepared(candidate: PreparedCandidate, job: Omit<ScorableJo
 
   // Hard caps: a job missing most of its must-have skills, or in the wrong field, can never look like a great match.
   if (skills.mustHaveTotal >= 3 && skills.mustHaveMatched / skills.mustHaveTotal < 0.4) total = Math.min(total, 55);
-  if (role.known && role.score < 30) total = Math.min(total, 45);
   if (exp.score <= 30) total = Math.min(total, 60);
   if (loc.foreign) total = Math.min(total, 55);
   // Someone starting out cannot get a senior role, however well the keywords line up.
@@ -680,6 +730,7 @@ export function scorePrepared(candidate: PreparedCandidate, job: Omit<ScorableJo
     }
   }
 
+  if (role.known && role.score < 30) total = Math.min(total, 45);
   if (scam.risk === 'LOW') total = Math.min(total, 50);
 
   const excludedReason =
@@ -703,7 +754,8 @@ export function scorePrepared(candidate: PreparedCandidate, job: Omit<ScorableJo
   if (skills.matched.length) reasons.push({ tone: 'good', text: `Skills you have: ${skills.matched.slice(0, 5).join(', ')}` });
   const missingMust = skills.missing.slice(0, 3);
   if (missingMust.length) reasons.push({ tone: skills.mustHaveTotal && skills.mustHaveMatched / skills.mustHaveTotal < 0.5 ? 'bad' : 'warn', text: `Missing: ${missingMust.join(', ')}` });
-  if (role.known) reasons.push({ tone: role.score >= 70 ? 'good' : role.score >= 45 ? 'warn' : 'bad', text: role.score >= 70 ? `Fits your target role (${role.note})` : role.score >= 45 ? `Only partly related to ${role.note}` : 'Different field from your target roles' });
+  if (role.known) reasons.push({ tone: role.score >= 70 ? 'good' : role.score >= 45 ? 'warn' : 'bad', text: role.score >= 70 ? `Fits your target role (${role.note})` : role.score >= 45 ? `Only partly related to ${role.note}` : `Different focus from ${role.note}` });
+  if (!empMatch) reasons.push({ tone: 'warn', text: `This is ${features.employment?.toLowerCase().replace(/_/g, ' ')} work. You prefer ${candidate.employment.join(' or ').toLowerCase().replace(/_/g, ' ')}.` });
   reasons.push({ tone: exp.score >= 80 ? 'good' : exp.score >= 55 ? 'warn' : 'bad', text: exp.note });
   reasons.push({ tone: loc.score >= 80 ? 'good' : loc.score >= 50 ? 'warn' : 'bad', text: loc.note });
   if (failed.length) reasons.push({ tone: 'bad', text: `Not eligible: ${failed.map((f) => f.label).join(', ')}` });

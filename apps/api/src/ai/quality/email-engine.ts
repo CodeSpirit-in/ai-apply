@@ -4,11 +4,12 @@
  */
 import type { CandidateProfileDto } from '@applypilot/shared-types';
 import { AI_SECURITY_RULES, wrapUntrusted } from '../../common/ai-guard';
-import { type AIProvider, linkedinLimit } from '../ai-provider';
+import type { AIProvider } from '../ai-provider';
 import { type Fact, type FactBank, type FactType, bankHasSkill, rankFacts, tokenize } from './fact-bank';
 import { checkGrounding, removeInvented } from './grounding';
 import { autoClean, checkStyle, openerOf, styleCritique, styleGuide } from './humanizer';
 import { digestContext, voiceForTone } from './outreach-context';
+import { isLinkedInNote, linkedinLimit, roleSubject, separateOutreachPoints, toClause } from './outreach-template';
 import { TASK_CONFIG, parseJsonLoose, runQualityLoop, words } from './pipeline';
 import { extractSkills, extractTechSkills, sameSkill } from './skills';
 
@@ -26,6 +27,7 @@ export interface OutreachInput {
   context?: string;
   contextKind: 'JD' | 'POST' | 'NONE';
   senderNote?: string;
+  attachResume?: boolean;
   conversation?: Array<{ from: 'me' | 'them'; text: string }>;
   variant?: 'dm' | 'note';
   maxChars?: number;
@@ -54,7 +56,7 @@ export interface OutreachEngineContext {
 }
 
 const INTENT_GUIDE: Record<EmailIntent, string> = {
-  COLD: 'First contact. Open with one short line naming the role and a specific reason for this role/company taken from the job text (if there is any). Then list 2-3 separate short bullet points (each on its own line starting with "• "): one bullet for the closest experience achievement, and one separate bullet per relevant project (never combine multiple projects or achievements into a single paragraph). Mention the resume is attached (email). End with one low-pressure question.',
+  COLD: 'First contact. Name the role and connect one specific detail of the work to the strongest relevant project or result. End with a single low-pressure question. Skip generic praise, a biography, and unsupported claims about the company.',
   REFERRAL: 'Asking for a referral or an intro. Respect their time: open with what you are applying for, list 1-2 short separate bullet points ("• ") for the closest experience or project proof (never cram them into one paragraph), make it easy to say yes or no, and offer to send a two-line blurb they can forward.',
   FOLLOW_UP: 'Follow-up to an earlier message or application with no reply yet. Short and polite, add ONE new useful detail (a relevant real achievement), restate the ask lightly. No guilt-tripping.',
   THANK_YOU: 'Thank-you after an interview or call. Thank them for something specific ONLY if the context or chat provides it (never invent details of the conversation), reinforce fit in one sentence, and say you are keen to continue.',
@@ -71,14 +73,14 @@ const SUBJECT_ANGLES: Record<EmailIntent, string> = {
 
 /** Accepted range. The prompt asks for a narrower one, so a draft slightly off target does not cost a second call. */
 const EMAIL_WORDS: Record<EmailIntent, [number, number]> = {
-  COLD: [60, 140],
+  COLD: [35, 120],
   REFERRAL: [60, 135],
   FOLLOW_UP: [30, 85],
   THANK_YOU: [40, 100],
   REPLY: [25, 120],
 };
 const EMAIL_TARGET: Record<EmailIntent, [number, number]> = {
-  COLD: [75, 120],
+  COLD: [50, 95],
   REFERRAL: [70, 110],
   FOLLOW_UP: [40, 70],
   THANK_YOU: [45, 80],
@@ -88,7 +90,8 @@ const EMAIL_TARGET: Record<EmailIntent, [number, number]> = {
 /** One draft plus one repair. After that the caller shows the no-AI draft instead of making the user wait. */
 const MAX_ATTEMPTS = 2;
 
-const firstNameOf = (n?: string) => (n || '').trim().split(/\s+/)[0] || '';
+const firstNameOf = (name?: string) =>
+  (name || '').trim().split(/\s+/).find((part) => !/^(?:mr|mrs|ms|mx|miss|dr|prof)\.?$/i.test(part)) || '';
 
 // ---- templates ----------------------------------------------------------------------------------------------------
 
@@ -97,12 +100,19 @@ export interface TemplateVars {
   recruiter_first_name?: string;
   company?: string;
   role?: string;
+  target?: string;
+  opportunity?: string;
   my_name?: string;
   my_first_name?: string;
   signature?: string;
   top_experience?: string;
   top_project?: string;
   top_skills?: string;
+  top_match?: string;
+  role_subject?: string;
+  relevant_examples?: string;
+  linkedin_evidence?: string;
+  resume_note?: string;
   years_experience?: string;
   location?: string;
   linkedin_url?: string;
@@ -117,12 +127,19 @@ export const TEMPLATE_VARIABLES = [
   'recruiter_name',
   'company',
   'role',
+  'target',
+  'opportunity',
   'my_name',
   'my_first_name',
   'signature',
   'top_experience',
   'top_project',
   'top_skills',
+  'top_match',
+  'role_subject',
+  'relevant_examples',
+  'linkedin_evidence',
+  'resume_note',
   'years_experience',
   'location',
   'linkedin_url',
@@ -133,11 +150,15 @@ export const TEMPLATE_VARIABLES = [
 ] as const;
 
 const OPTIONAL_TEMPLATE_VARS = new Set<string>([
+  'relevant_examples',
   'recruiter_first_name',
   'recruiter_name',
   'top_experience',
   'top_project',
   'top_skills',
+  'top_match',
+  'linkedin_evidence',
+  'resume_note',
   'years_experience',
   'location',
   'linkedin_url',
@@ -152,6 +173,7 @@ export interface StarterOutreachTemplate {
   name: string;
   channel: 'EMAIL' | 'LINKEDIN';
   intent: EmailIntent;
+  variant?: 'note';
   subject: string;
   body: string;
 }
@@ -159,106 +181,159 @@ export interface StarterOutreachTemplate {
 export const STARTER_OUTREACH_TEMPLATES: StarterOutreachTemplate[] = [
   {
     id: 'starter-cold-direct',
-    name: 'Cold Email — Direct Role (Bulleted)',
+    name: 'Recruiter · role and strongest match',
     channel: 'EMAIL',
     intent: 'COLD',
-    subject: 'Application: {{role}} at {{company}} — {{my_name}}',
-    body: 'Hi {{recruiter_first_name}},\n\nI recently applied for the {{role}} role at {{company}} and wanted to share a quick snapshot:\n\n• Experience: {{top_experience}}\n• Project: {{top_project}}\n• Core skills: {{top_skills}}\n\nMy resume is attached for review. Would you be open to a quick 10-minute chat this week?\n\nBest regards,\n{{signature}}',
+    subject: '{{role_subject}}',
+    body: "Hi {{recruiter_first_name}},\n\nI'm interested in {{opportunity}}.\n\n{{top_match}}\n\n{{resume_note}}\n\nWould you be open to a short call about the role?\n\nBest,\n{{signature}}",
   },
   {
     id: 'starter-cold-proof',
-    name: 'Cold Email — Proof-First (Hiring Manager)',
+    name: 'Hiring manager introduction',
     channel: 'EMAIL',
     intent: 'COLD',
-    subject: '{{role}} at {{company}} — {{my_name}}',
-    body: 'Hi {{recruiter_first_name}},\n\nI noticed the {{role}} opening at {{company}}. A couple of relevant highlights:\n\n• {{top_experience}}\n• {{top_project}}\n\nMy resume is attached (GitHub: {{github_url}}). Worth a short call this week?\n\nThanks,\n{{signature}}',
+    subject: '{{role_subject}}',
+    body: "Hi {{recruiter_first_name}},\n\nI'm interested in {{opportunity}}.\n\n{{relevant_examples}}\n\n{{resume_note}}\n\nWhat would you want the next person on your team to tackle first?\n\nThanks,\n{{signature}}",
+  },
+  {
+    id: 'starter-cold-founder',
+    name: 'Founder or owner · lead with a result',
+    channel: 'EMAIL',
+    intent: 'COLD',
+    subject: '{{role_subject}}',
+    body: "Hi {{recruiter_first_name}},\n\n{{top_match}}\n\nI'd like to explore {{opportunity}}.\n\n{{resume_note}}\n\nWhat problem would you most like a new hire to solve?\n\nBest,\n{{signature}}",
   },
   {
     id: 'starter-cold-fresher',
-    name: 'Cold Email — Fresher / Intern',
+    name: 'Intern or early-career introduction',
     channel: 'EMAIL',
     intent: 'COLD',
-    subject: '{{role}} candidate — {{top_skills}} | {{my_name}}',
-    body: 'Hi {{recruiter_first_name}},\n\nI am reaching out about the {{role}} opportunity at {{company}}:\n\n• Flagship project: {{top_project}}\n• Prior work: {{top_experience}}\n• Stack: {{top_skills}}\n\nResume is attached (Portfolio: {{portfolio_url}}). Could you point me to the right next step?\n\nBest,\n{{signature}}',
+    subject: '{{role_subject}}',
+    body: "Hi {{recruiter_first_name}},\n\nI'm interested in {{opportunity}}.\n\n• {{top_project}}\n• {{top_experience}}\n\nPortfolio: {{portfolio_url}}\n{{resume_note}}\n\nWould you consider an early-career candidate for the team?\n\nBest,\n{{signature}}",
   },
   {
     id: 'starter-referral-email',
-    name: 'Cold Email — Referral Request',
+    name: 'Referral request',
     channel: 'EMAIL',
     intent: 'REFERRAL',
-    subject: 'Quick referral question: {{role}} at {{company}}',
-    body: 'Hi {{recruiter_first_name}},\n\nI am applying for the {{role}} role at {{company}} and noticed you are on the team.\n\n• {{top_experience}}\n• {{top_project}}\n\nIf you are comfortable referring me, I would really appreciate it — happy to send a 2-line blurb + resume (attached). No worries if you are busy!\n\nBest regards,\n{{signature}}',
+    subject: 'Referral question about {{target}}',
+    body: "Hi {{recruiter_first_name}},\n\nI'm interested in {{opportunity}}.\n\n{{top_match}}\n\n{{resume_note}}\n\nIf my background looks relevant, would you feel comfortable referring me?\n\nThanks,\n{{signature}}",
   },
   {
     id: 'starter-cold-speculative',
-    name: 'Cold Email — Speculative / Future Roles',
+    name: 'Future opportunities',
     channel: 'EMAIL',
     intent: 'COLD',
-    subject: 'Interested in {{role}} work at {{company}}',
-    body: 'Hi {{recruiter_first_name}},\n\nI have been following {{company}} and wanted to introduce myself for upcoming {{role}} roles:\n\n• {{top_experience}}\n• {{top_project}}\n• Skills: {{top_skills}}\n\nResume is attached. Glad to stay on your radar even if you are not hiring immediately.\n\nThanks,\n{{signature}}',
+    subject: 'Future opportunities | {{target}}',
+    body: "Hi {{recruiter_first_name}},\n\nI'm exploring {{opportunity}}.\n\n{{top_match}}\n\n{{resume_note}}\n\nDo you expect to hire for this kind of work in the coming months?\n\nThanks,\n{{signature}}",
   },
   {
     id: 'starter-followup-email',
-    name: 'Follow-Up #1 — 4–5 Days Later',
+    name: 'Follow up on an earlier message',
     channel: 'EMAIL',
     intent: 'FOLLOW_UP',
-    subject: 'Following up: {{role}} at {{company}}',
-    body: 'Hi {{recruiter_first_name}},\n\nJust following up briefly on my note for the {{role}} role at {{company}}.\n\n• Additional highlight: {{top_project}}\n\nStill very interested — let me know if anything else would help.\n\nBest,\n{{signature}}',
+    subject: 'Following up on {{target}}',
+    body: "Hi {{recruiter_first_name}},\n\nI'm following up on my earlier message about {{opportunity}}.\n\n• {{top_match}}\n\nIs there anything else I can share to help with your review?\n\nBest,\n{{signature}}",
   },
   {
     id: 'starter-thankyou-email',
-    name: 'Post-Interview Thank-You',
+    name: 'Post-interview thank-you',
     channel: 'EMAIL',
     intent: 'THANK_YOU',
-    subject: 'Thank you — {{role}} conversation at {{company}}',
-    body: 'Hi {{recruiter_first_name}},\n\nThank you for taking the time to speak with me about the {{role}} role at {{company}}.\n\nTalking through the team made me even more excited to contribute with {{top_skills}}. Looking forward to next steps!\n\nWarm regards,\n{{signature}}',
+    subject: 'Thank you for speaking with me about {{target}}',
+    body: "Hi {{recruiter_first_name}},\n\nThank you for taking the time to speak with me about {{opportunity}}. I'm still interested and appreciate hearing more about the position.\n\nPlease let me know if I can send anything else as you decide on next steps.\n\nBest,\n{{signature}}",
+  },
+  {
+    id: 'starter-reply-email',
+    name: 'Acknowledge a recruiter reply',
+    channel: 'EMAIL',
+    intent: 'REPLY',
+    subject: 'Thanks for your reply about {{target}}',
+    body: "Hi {{recruiter_first_name}},\n\nThanks for getting back to me about {{opportunity}}.\n\n{{resume_note}}\n\nI'm happy to share any other details you need for your review.\n\nBest,\n{{signature}}",
   },
   {
     id: 'starter-linkedin-note',
-    name: 'LinkedIn Connection Note (≤ 200 chars)',
+    name: 'LinkedIn connection note',
     channel: 'LINKEDIN',
     intent: 'COLD',
+    variant: 'note',
     subject: '',
-    body: 'Hi {{recruiter_first_name}}, I applied for {{role}} at {{company}} and work with {{top_skills}}. Would love to connect!',
+    body: "Hi {{recruiter_first_name}}, I'm interested in {{opportunity}}. Would you be open to connecting?",
   },
   {
     id: 'starter-linkedin-dm',
-    name: 'LinkedIn Recruiter DM (Bulleted)',
+    name: 'LinkedIn recruiter introduction',
     channel: 'LINKEDIN',
     intent: 'COLD',
     subject: '',
-    body: 'Hi {{recruiter_first_name}},\n\nI saw the {{role}} opening at {{company}} and wanted to reach out directly:\n\n• {{top_experience}}\n• {{top_project}}\n• Skills: {{top_skills}}\n\nHappy to share my resume or apply through your preferred link!\n\nThanks,\n{{my_first_name}}',
+    body: "Hi {{recruiter_first_name}},\n\nI'm interested in {{opportunity}}.\n\n{{linkedin_evidence}}\n\nWould it help if I sent my resume?\n\n{{my_first_name}}",
+  },
+  {
+    id: 'starter-linkedin-founder',
+    name: 'LinkedIn founder or owner',
+    channel: 'LINKEDIN',
+    intent: 'COLD',
+    subject: '',
+    body: "Hi {{recruiter_first_name}},\n\n{{linkedin_evidence}}\n\nI'm exploring {{opportunity}}.\n\nIs your team hiring for this kind of work?\n\n{{my_first_name}}",
+  },
+  {
+    id: 'starter-linkedin-manager',
+    name: 'LinkedIn hiring manager',
+    channel: 'LINKEDIN',
+    intent: 'COLD',
+    subject: '',
+    body: "Hi {{recruiter_first_name}},\n\nI'm interested in {{opportunity}}.\n\n{{linkedin_evidence}}\n\nWhat would you want a new hire to tackle first?\n\n{{my_first_name}}",
   },
   {
     id: 'starter-linkedin-referral',
-    name: 'LinkedIn Referral / Follow-Up DM',
+    name: 'LinkedIn referral request',
     channel: 'LINKEDIN',
     intent: 'REFERRAL',
     subject: '',
-    body: 'Hi {{recruiter_first_name}},\n\nThanks for connecting! I am very interested in the {{role}} role at {{company}}.\n\n• {{top_experience}}\n• {{top_project}}\n\nWould you be open to pointing me to the hiring manager or sharing a referral? No pressure either way!\n\n— {{my_first_name}}',
+    body: "Hi {{recruiter_first_name}},\n\nI'm interested in {{opportunity}}.\n\n{{linkedin_evidence}}\n\nWould you be comfortable referring me?\n\n{{my_first_name}}",
   },
 ];
 
+const TEMPLATE_TOKEN = /\{\{([^{}\r\n]*)\}\}/g;
+
+export function hasTemplatePlaceholders(text: string): boolean {
+  return /\{\{|\}\}/.test(text);
+}
+
+export function mentionsResumeAttachment(text: string): boolean {
+  return /\b(?:I(?:['’]ve| have)? attached (?:my |the )?(?:r[ée]sum[ée]|CV)(?!\p{L})|(?:r[ée]sum[ée]|CV) (?:is )?attached\b|attached (?:is|you(?:['’]ll| will) find) (?:my |the )?(?:r[ée]sum[ée]|CV)(?!\p{L}))/iu.test(text);
+}
+
+export function unknownTemplateVariables(text: string): string[] {
+  const used = [...text.matchAll(TEMPLATE_TOKEN)].map((match) => match[1].trim().toLowerCase());
+  const unknown = used.filter((key) => !(TEMPLATE_VARIABLES as readonly string[]).includes(key));
+  if (hasTemplatePlaceholders(text.replace(TEMPLATE_TOKEN, ''))) unknown.push('unclosed placeholder');
+  return [...new Set(unknown.map((key) => key || 'empty placeholder'))];
+}
+
 export function fillTemplate(text: string, vars: TemplateVars): { text: string; unresolved: string[] } {
-  const unresolved: string[] = [];
-  let out = text.replace(/\{\{\s*([a-z_]+)\s*\}\}/gi, (_m, key: string) => {
-    const k = key.toLowerCase() as keyof TemplateVars;
+  const unresolved = unknownTemplateVariables(text);
+  let out = text.replace(TEMPLATE_TOKEN, (match, key: string) => {
+    const k = key.trim().toLowerCase() as keyof TemplateVars;
     if (!(TEMPLATE_VARIABLES as readonly string[]).includes(k)) {
-      unresolved.push(key);
-      return `{{${key}}}`;
+      return match;
     }
-    const v = vars[k];
+    const v = vars[k]?.trim();
     if (v) return v;
-    if (!OPTIONAL_TEMPLATE_VARS.has(k)) unresolved.push(key);
+    if (!OPTIONAL_TEMPLATE_VARS.has(k)) unresolved.push(k);
     return '';
   });
+  if (!unresolved.length && hasTemplatePlaceholders(out)) unresolved.push('placeholder in filled details');
   out = out
-    .replace(/\b(Hi|Hello|Dear|Hey)\s+,/g, '$1,')
-    .replace(/\b(Hi|Hello|Dear|Hey)\s+$/gm, '$1,')
-    // Remove bullet or labelled link lines whose optional variable resolved to empty.
-    .replace(/^[ \t]*•[ \t]*(?:[A-Za-z ]+:\s*)?$\n?/gm, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\b(Hi|Hello|Dear|Hey)[ \t]+,/g, '$1,')
+    .replace(/\b(Hi|Hello|Dear|Hey)[ \t]+$/gm, '$1,')
+    .replace(/^[ \t]*[•*-][ \t]*(?:[A-Za-z ]+:[ \t]*)?$\n?/gm, '')
+    .replace(/^[ \t]*(?:GitHub|Portfolio|LinkedIn):[ \t]*$\n?/gim, '')
     .replace(/\s*\(\s*(?:GitHub|Portfolio|LinkedIn):\s*\)/gi, '')
-    .replace(/\n{3,}/g, '\n\n');
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
   return { text: out, unresolved: [...new Set(unresolved)] };
 }
 
@@ -367,14 +442,13 @@ function selectRelevant(input: OutreachInput, ctx: Pick<OutreachEngineContext, '
 function lengthRule(input: OutreachInput): string {
   if (input.channel === 'LINKEDIN') {
     const limit = linkedinLimit(input);
-    if (limit <= 300) {
-      const targetLimit = input.maxChars ? limit : Math.min(limit, 200);
-      return `LinkedIn connection note of AT MOST ${targetLimit} characters (keep the ask intact at the end, never truncate mid-sentence). No subject.`;
+    if (isLinkedInNote(input)) {
+      return `LinkedIn connection note of AT MOST ${limit} characters in one paragraph. Keep the ask intact. No subject or sign-off.`;
     }
-    return `LinkedIn direct message of ${Math.min(450, limit - 100)}-${Math.min(limit, 800)} characters. Open with 1 short line, then put EACH relevant experience/project on its own short bullet line starting with "• " (max 2-3 crisp bullets, never one merged paragraph), then 1 short closing ask. No subject. End with the candidate's first name.`;
+    return `LinkedIn direct message under ${limit} characters. Give the role, one relevant example and one clear ask their own short paragraphs. No bullets or subject. End with the candidate's first name.`;
   }
   const [lo, hi] = EMAIL_TARGET[input.intent];
-  return `Email body of ${lo}-${hi} words: 1 short opening line, then 2-3 separate short bullet points ("• ", one line per experience/project — never merge achievements or projects into one paragraph), then 1 short closing ask line. Stop after the last sentence: no "Best regards", name or contact lines, they are added automatically. A specific subject under 70 characters (not generic).`;
+  return `Email body of ${lo}-${hi} words. Give the opening, evidence, optional attachment and one closing question separate paragraphs. Each project or result gets its own line. Use bullets only for multiple examples. Stop after the last sentence. The signature is added automatically. Lead the subject with the role and a verified detail, under 70 characters.`;
 }
 
 /** Who the candidate is. No contact details, salary, notice period or personal data. */
@@ -413,12 +487,22 @@ function buildPrompt(input: OutreachInput, ctx: OutreachEngineContext, rel: Rele
       ? 'You improve a job seeker\'s OWN outreach message. Keep their structure, voice, greeting and sign-off. Make it clearer, more specific to this role/company, and tighter.'
       : 'You write a truthful, specific outreach message for a job seeker, in their voice.',
     `Intent: ${input.intent}. ${INTENT_GUIDE[input.intent]}`,
-    improving ? '' : `Format: ${lengthRule(input)}`,
+    improving && input.channel === 'EMAIL' ? '' : `Format: ${lengthRule(input)}`,
     improving
       ? "IMPROVE RULES: 1) Keep the user's meaning, tone, paragraph structure and signature phrases. 2) Fix grammar and remove filler or clichés. 3) Add AT MOST two concrete specifics taken from FACTS (the role/company, or one relevant achievement). 4) Never change facts the user wrote. 5) Keep the length within about 25% of the original. 6) Do not add a new ask if the user already has one."
       : '',
-    'RULES: use ONLY the FACTS and CANDIDATE data. Never invent employers, projects, tools, numbers, outcomes or details of a past conversation. Pick the 2-3 facts closest to this job and put EACH experience/project on its OWN short bullet line starting with "• " (one crisp line each — never combine multiple projects or achievements into one paragraph). Do not dump a raw skill list. No placeholders in brackets.',
-    input.channel === 'EMAIL' && (input.intent === 'COLD' || input.intent === 'REFERRAL') && !improving ? 'Mention that the resume is attached.' : '',
+    'RULES: use ONLY the FACTS and CANDIDATE data. Never invent employers, projects, tools, numbers, outcomes, previous applications or conversations. No placeholders in brackets.',
+    input.channel === 'LINKEDIN'
+      ? 'Use at most one grounded example in prose. Keep one clear ask, with no bullets, skill lists or links.'
+      : 'Use one strong example or two complementary examples. State what the candidate did and the result if known. Avoid lists of skills.',
+    !improving && input.intent === 'COLD'
+      ? 'Use a concrete problem from the posting. If the recipient is explicitly a founder or owner, lead with a verified outcome. For a hiring manager, show how the work was done. For a recruiter, lead with role fit. When unknown, stay neutral. Never assume a title, a pain point, a vacancy, prior contact or that the person wrote the post.'
+      : '',
+    input.channel === 'EMAIL' && input.attachResume === false
+      ? 'The resume will not be attached. Do not say or imply an attachment is included.'
+      : input.channel === 'EMAIL' && (input.intent === 'COLD' || input.intent === 'REFERRAL') && !improving
+        ? 'Mention that the resume is attached.'
+        : '',
     styleGuide(voice, { bannedPhrases: w.bannedPhrases, sample: w.sampleWriting?.slice(0, 2).map((x) => safeProfileText(x, 700)).filter(Boolean) }),
     usedOpeners.length ? `Already used in recent messages, so open differently: ${usedOpeners.map((o) => `"${o}..."`).join(', ')}` : '',
     `CANDIDATE:\n${renderCandidate(ctx, rel.matched)}`,
@@ -462,6 +546,7 @@ function stripSignoff(body: string, fullName: string): string {
 }
 
 function ensureSignoff(body: string, input: OutreachInput, profile: CandidateProfileDto): string {
+  if (input.channel === 'LINKEDIN' && isLinkedInNote(input)) return body.replace(/\s*\n\s*/g, ' ');
   const name = profile.fullName || '';
   const first = firstNameOf(name);
   const tail = body.split('\n').slice(-4).join(' ').toLowerCase();
@@ -487,23 +572,59 @@ function echoableText(input: OutreachInput, profile: CandidateProfileDto): strin
 const allowedNames = (input: OutreachInput, profile: CandidateProfileDto): string[] =>
   [input.company, input.roleTitle, input.recruiterName, firstNameOf(input.recruiterName), profile.fullName].filter(Boolean) as string[];
 
-function templateVars(input: OutreachInput, profile: CandidateProfileDto, bank?: FactBank): TemplateVars {
-  const topExp = bank?.facts.find((f) => f.type === 'experience');
-  const topProj = bank?.facts.find((f) => f.type === 'project');
-  const expText = topExp ? (topExp.title && topExp.title !== topExp.text ? `${topExp.title}: ${clipText(topExp.text, 120)}` : clipText(topExp.text, 140)) : '';
-  const projText = topProj ? (topProj.title && topProj.title !== topProj.text ? `${topProj.title}: ${clipText(topProj.text, 120)}` : clipText(topProj.text, 140)) : '';
-  const skills = bank?.skills.size ? [...bank.skills].slice(0, 4).join(', ') : (profile.skills ?? []).slice(0, 4).map((s) => s.name).join(', ');
+function templateVars(input: OutreachInput, { profile, bank }: Pick<OutreachEngineContext, 'profile' | 'bank'>, rel: Relevance): TemplateVars {
+  const examples = rel.facts.filter((fact) => fact.type === 'experience' || fact.type === 'project');
+  const targetTerms = new Set(tokenize([input.roleTitle, rel.context].filter(Boolean).join(' '))
+    .filter((t) => !/^(engineer|analyst|manager|developer|associate|senior|junior|intern|specialist|support|have|about)$/.test(t)));
+  const relevant = examples.filter((f) =>
+    f.skills.some((s) => rel.matched.some((k) => sameSkill(s, k))) ||
+    tokenize(`${f.title} ${f.text}`).some((t) => targetTerms.has(t)));
+  // An unrelated job should not displace a relevant project for a career changer.
+  const facts = relevant.length ? relevant : examples.slice(0, 1);
+  const evidence = (fact?: Fact) => {
+    if (!fact) return undefined;
+    const title = fact.title === 'Resume' ? '' : fact.title;
+    const sentence = fact.text.length <= 220 ? fact.text : fact.text.match(/^.{12,220}?[.!?](?=\s|$)/)?.[0];
+    if (!sentence || sentence === title) return title || undefined;
+    return title ? `${title}: ${sentence}` : sentence;
+  };
+  const role = input.roleTitle?.trim().replace(/\s+(?:roles?|positions?)$/i, '');
+  const company = input.company?.trim();
+  const location = company ? ` at ${company}` : '';
+  const target = `${role || 'open roles'}${location}`;
+  const opportunity = role ? `the ${role} role${location}` : `opportunities${location || ' on your team'}`;
+  const noteOpportunity = [opportunity, role ? `the ${role} role` : '', company ? `roles at ${company}` : '']
+    .find((text) => text && text.length <= linkedinLimit(input) - 78) || 'open roles';
+  const personal = (fact?: Fact) => {
+    if (!fact || fact.title === fact.text || fact.text.length > 180) return undefined;
+    const clause = toClause(fact.text);
+    if (!clause.verb) return undefined;
+    const employer = fact.type === 'experience' ? fact.title.split(' at ').slice(1).join(' at ') : '';
+    const project = fact.type === 'project' && fact.title !== 'Resume' && !fact.text.toLowerCase().includes(fact.title.toLowerCase()) ? fact.title : '';
+    return `${employer ? `At ${employer}, ` : project ? `On ${project}, ` : ''}I ${clause.text}.`;
+  };
+  const best = facts.find((f) => f.title !== f.text) ?? facts[0];
+  const skillProof = rel.matched.length ? `I work with ${rel.matched.slice(0, 2).join(' and ')}.` : undefined;
+  const bestLine = personal(best) || (best?.type === 'project' && best.title !== 'Resume' ? `I worked on ${best.title}.` : undefined);
+  const proofLines = [best, facts.find((f) => f.type !== best?.type)].map((f) => personal(f) || evidence(f)).filter(Boolean);
   return {
     recruiter_name: input.recruiterName,
     recruiter_first_name: firstNameOf(input.recruiterName),
     company: input.company,
     role: input.roleTitle,
+    target: target.length > 150 ? role || 'open roles' : target,
+    role_subject: roleSubject(target.length > 150 ? role || 'open roles' : target, rel.matched),
+    opportunity: input.channel === 'LINKEDIN' && isLinkedInNote(input) ? noteOpportunity : opportunity,
     my_name: profile.fullName,
     my_first_name: firstNameOf(profile.fullName),
     signature: profile.preferences?.writing?.signature || profile.fullName,
-    top_experience: expText || undefined,
-    top_project: projText || undefined,
-    top_skills: skills || undefined,
+    relevant_examples: proofLines.length > 1 ? proofLines.map((line) => `• ${line}`).join('\n') : proofLines[0] || skillProof,
+    top_experience: evidence(examples.find((fact) => fact.type === 'experience')),
+    top_project: evidence(examples.find((fact) => fact.type === 'project')),
+    top_skills: (rel.matched.length ? rel.matched : [...bank.skills]).slice(0, 4).join(', '),
+    top_match: personal(best) || evidence(best) || skillProof,
+    linkedin_evidence: bestLine || skillProof || facts.map(personal).find(Boolean),
+    resume_note: input.attachResume ? "I've attached my resume." : undefined,
     years_experience: profile.experienceYears != null ? String(profile.experienceYears) : undefined,
     location: profile.location || undefined,
     linkedin_url: profile.linkedinUrl || undefined,
@@ -514,23 +635,37 @@ function templateVars(input: OutreachInput, profile: CandidateProfileDto, bank?:
   };
 }
 
-/** Fills the user's template without a model. Null when a variable is unknown. */
-function fillUserTemplate(input: OutreachInput, ctx: Pick<OutreachEngineContext, 'bank' | 'profile'>): OutreachOutput | null {
-  const vars = templateVars(input, ctx.profile, ctx.bank);
-  const body = fillTemplate(input.template!.body, vars);
-  const subj = fillTemplate(input.template!.subject ?? '', vars);
-  if (body.unresolved.length || subj.unresolved.length) return null;
-  const warnings = checkGrounding(input.template!.body, ctx.bank, { allowNames: allowedNames(input, ctx.profile), contextText: input.context })
+type TemplateInput = OutreachInput & { template: NonNullable<OutreachInput['template']> };
+
+/** Fills the template without a model and reports what needs to be fixed before it can be used. */
+export function renderOutreachTemplate(input: TemplateInput, ctx: Pick<OutreachEngineContext, 'bank' | 'profile'>):
+  { draft: OutreachOutput; error?: never } | { draft?: never; error: string } {
+  const rel = selectRelevant(input, ctx);
+  const vars = templateVars(input, ctx, rel);
+  const body = fillTemplate(input.template.body, vars);
+  const email = input.channel === 'EMAIL';
+  const subj = fillTemplate(email ? input.template.subject ?? '' : '', vars);
+  const unresolved = [...new Set([...body.unresolved, ...subj.unresolved])];
+  if (unresolved.length) return { error: `Fill in or fix these template details: ${unresolved.join(', ')}.` };
+  if (!body.text) return { error: 'The template needs a message after personalization.' };
+  if (email && input.attachResume === false && mentionsResumeAttachment(body.text)) {
+    return { error: 'This template says your resume is attached. Select a resume or use {{resume_note}} for the attachment line.' };
+  }
+  const max = email ? 4000 : linkedinLimit(input);
+  if (body.text.length > max) return { error: `The personalized template exceeds ${max} characters. Shorten it or choose another template.` };
+  const subject = email ? subj.text.replace(/\s+/g, ' ') || plainSubjects(input, rel, ctx.profile.fullName || 'Candidate')[0] || 'Job inquiry' : '';
+  if (subject.length > 200) return { error: 'The personalized subject exceeds 200 characters. Shorten the subject in your template.' };
+  const warnings = checkGrounding(input.template.body, ctx.bank, { allowNames: allowedNames(input, ctx.profile), contextText: input.context })
     .issues.filter((i) => i.severity === 'error')
     .map((i) => i.message);
-  return {
-    subject: subj.text.trim(),
-    subjectOptions: subj.text.trim() ? [subj.text.trim()] : [],
-    body: autoClean(body.text),
+  return { draft: {
+    subject,
+    subjectOptions: subject ? [subject] : [],
+    body: body.text,
     mode: 'template-filled',
     userClaimWarnings: warnings,
     quality: { attempts: 0, passed: true, issues: [] },
-  };
+  } };
 }
 
 /** Subjects made only of the inputs and the candidate's own skills. */
@@ -540,7 +675,7 @@ function plainSubjects(input: OutreachInput, rel: Relevance, name: string): stri
   const target = role ? `${role}${company ? ` at ${company}` : ''}` : company ? `roles at ${company}` : 'open roles on your team';
   const skills = rel.matched.slice(0, 2).join(' and ');
   const byIntent: Record<EmailIntent, string[]> = {
-    COLD: [skills ? `${target}: ${skills} experience` : '', `${name}, applying for ${target}`, `Question about ${role ? `the ${role} role` : target}`],
+    COLD: [roleSubject(target, rel.matched), `${name}, applying for ${target}`, `Question about ${role ? `the ${role} role` : target}`],
     REFERRAL: [`Referral for ${target}?`, `Quick question about ${target}`, skills ? `${target}: ${skills} experience` : ''],
     FOLLOW_UP: [`Following up: ${target}`, `Is ${role ? `the ${role} role` : 'the role'} still open?`],
     THANK_YOU: [`Thank you: ${target}`, 'Thanks for your time'],
@@ -583,18 +718,16 @@ export async function writeOutreach(input: OutreachInput, ctx: OutreachEngineCon
   const allowNames = allowedNames(input, profile);
 
   // ---- template as-is: only fill variables, never call a model ------------------------------------------------
-  if (input.template?.mode === 'asis') return fillUserTemplate(input, ctx);
+  if (input.template?.mode === 'asis') return renderOutreachTemplate({ ...input, template: input.template }, ctx).draft ?? null;
 
   if (!ctx.provider.isConfigured() || ctx.provider.providerName === 'mock') return null;
 
-  const improving = input.template?.mode === 'improve';
-  const vars = templateVars(input, profile, bank);
-  // Variables inside the user's template are filled first so the model sees the real names and cannot invent them.
-  const filled = improving ? fillTemplate(input.template!.body, vars) : null;
-  if (improving && filled!.unresolved.length) return null;
-  const filledSubject = improving ? fillTemplate(input.template!.subject ?? '', vars) : null;
-  const userSubject = filledSubject && !filledSubject.unresolved.length ? filledSubject.text.trim() : '';
-  const workInput: OutreachInput = improving ? { ...input, template: { ...input.template!, body: filled!.text, subject: userSubject } } : input;
+  // Fill the template first so the model works with the actual details.
+  const personalized = input.template ? renderOutreachTemplate({ ...input, template: input.template }, ctx).draft : undefined;
+  if (input.template && !personalized) return null;
+  const improving = Boolean(personalized);
+  const userSubject = personalized?.subject ?? '';
+  const workInput: OutreachInput = personalized ? { ...input, template: { mode: 'improve', body: personalized.body, subject: userSubject } } : input;
   const originalBody = workInput.template?.body ?? '';
   const userClaimWarnings = improving ? checkGrounding(originalBody, bank, { allowNames, contextText: input.context }).issues.filter((i) => i.severity === 'error').map((i) => i.message) : undefined;
 
@@ -602,7 +735,6 @@ export async function writeOutreach(input: OutreachInput, ctx: OutreachEngineCon
   const grounding = { allowNames, contextText: echoableText(input, profile) };
   const [lo, hi] = EMAIL_WORDS[input.intent];
   const limit = input.channel === 'LINKEDIN' ? linkedinLimit(input) : 0;
-  const isNote = input.channel === 'LINKEDIN' && limit <= 300;
   const backupSubjects = input.channel === 'EMAIL' ? [userSubject, ...plainSubjects(input, rel, profile.fullName || 'Candidate')].filter(Boolean) : [];
   // Every subject the user can pick is fact-checked, not only the first one.
   const usableSubject = (s: string) =>
@@ -628,6 +760,7 @@ export async function writeOutreach(input: OutreachInput, ctx: OutreachEngineCon
           ownWords: [w.aboutMe, w.careerGoal, w.headline, input.senderNote, ...(input.conversation ?? []).map((m) => m.text)].filter(Boolean).join(' '),
         });
       }
+      if (!improving && (input.channel === 'EMAIL' || !isLinkedInNote(input))) body = separateOutreachPoints(body);
       // A bad subject is replaced by a good alternative here; it is never worth a second model call.
       const proposed = [parsed.subject, ...(Array.isArray(parsed.subjects) ? parsed.subjects : [])].map((x) => (typeof x === 'string' ? x.replace(/\s+/g, ' ').trim() : ''));
       const good = input.channel === 'EMAIL' ? [...new Set(proposed)].filter(usableSubject) : [];
@@ -640,9 +773,9 @@ export async function writeOutreach(input: OutreachInput, ctx: OutreachEngineCon
       const body = draft.body;
       if (!body) return { hard: ['empty body'], soft: [], critique: 'Return a non-empty "body".' };
       if (PLACEHOLDER.test(body)) hard.push('contains a placeholder');
+      if (input.channel === 'EMAIL' && input.attachResume === false && mentionsResumeAttachment(body)) hard.push('claims a resume is attached');
       if (input.channel === 'LINKEDIN') {
         if (body.length > limit) hard.push(`over ${limit} characters`);
-        if (!isNote && body.length < Math.min(450, limit - 100) * 0.8) hard.push('too short for a LinkedIn message');
       } else {
         const wc = words(body);
         // The user's own template sets its own length; the intent range only applies to generated drafts.
@@ -669,7 +802,13 @@ export async function writeOutreach(input: OutreachInput, ctx: OutreachEngineCon
       // Clichés, banned phrases and reused openers are worth a rewrite; sentence rhythm alone is only noted.
       if (style.phrases.length || style.repeatedOpeners.length) soft.push(styleCritique(style));
       else if (style.structure.length) draft.notes.push(styleCritique(style));
-      if (!improving && input.channel === 'EMAIL') soft.push(...relevanceIssues(input, draft, rel));
+      if (!improving && input.channel === 'EMAIL') {
+        const issues = relevanceIssues(input, draft, rel);
+        if (input.intent === 'COLD') {
+          hard.push(...issues);
+          if ((body.match(/\?/g) ?? []).length > 1) hard.push('Keep just one closing question.');
+        } else soft.push(...issues);
+      }
       const critique = [...hard.map((h) => `Problem: ${h}`), ...soft, ...draft.notes].filter(Boolean).join('. ');
       return { hard, soft, critique };
     },

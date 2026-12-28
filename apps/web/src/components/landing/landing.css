@@ -598,9 +598,10 @@
   padding: 64px 20px 32px;
 }
 .lp-foot-top {
+  --footer-column-gap: 24px;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 40px 24px;
+  gap: 32px var(--footer-column-gap);
 }
 .lp-foot-about {
   grid-column: 1 / -1;
@@ -619,6 +620,17 @@
   border-radius: 999px;
   font-size: 13px;
   color: var(--lp-muted);
+}
+.lp-foot-feature-columns {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: var(--footer-column-gap);
+}
+.lp-foot-product-columns {
+  display: grid;
+  align-content: start;
+  gap: 24px;
 }
 .lp-foot nav {
   display: grid;
@@ -670,11 +682,14 @@
     padding: 64px 32px 32px;
   }
   .lp-foot-top {
-    grid-template-columns: 1.35fr repeat(4, minmax(0, 1fr));
-    gap: 48px;
+    --footer-column-gap: clamp(24px, 3vw, 42px);
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 2.25fr) minmax(0, 0.9fr) minmax(0, 0.95fr);
+  }
+  .lp-foot-about,
+  .lp-foot-feature-columns {
+    grid-column: auto;
   }
   .lp-foot-about {
-    grid-column: auto;
     align-content: start;
   }
   .lp-foot nav a {
