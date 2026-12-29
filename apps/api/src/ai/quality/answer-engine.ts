@@ -4,7 +4,7 @@
  */
 import { createHash } from 'crypto';
 import { type QuestionInput, type QuestionType, classifyQuestion, isLongType, resolveField } from '@applypilot/ats-adapters';
-import type { CandidateProfileDto } from '@applypilot/shared-types';
+import type { CandidateProfileDto, ParsedResumeData } from '@applypilot/shared-types';
 import { sanitizeUntrusted, wrapUntrusted } from '../../common/ai-guard';
 import type { AIProvider } from '../ai-provider';
 import { normalizeQuestion } from './answer-bank';
@@ -43,6 +43,7 @@ export function lengthFor(type: QuestionType, q: QuestionInput): LengthSpec {
     const max = Math.max(1, Math.floor(cap / 6));
     return { min: Math.min(max, cap <= 200 ? 3 : 15), max, note: 'Answer directly in complete sentences. Keep only the most relevant example.' };
   }
+  if (q.fieldType === 'text') return { min: 6, max: 45, note: 'Write one or two sentences for this single-line field.' };
   switch (type) {
     case 'motivation':
       return { min: 70, max: 150, note: 'About 90-130 words: one specific reason this company/role, then one matching real achievement.' };
@@ -109,6 +110,8 @@ export interface AnswerContext {
   useJudge?: boolean;
   /** Raw text of the selected resume; used only when it could not be parsed into facts. */
   resumeText?: string | null;
+  /** Parsed facts from the selected resume, used for deterministic form filling. */
+  resumeData?: Partial<ParsedResumeData> | null;
   /** Reuse a recent checked answer to the same prompt (form filling). Leave off where the user asks for a new draft. */
   useCache?: boolean;
 }
@@ -153,11 +156,11 @@ const resumeExcerpt = (text?: string | null, maxChars = 3000): string =>
 /** The candidate block shared by every AI call of the form: facts ranked for this job, plus a compact resume excerpt for details not parsed into structured fields. */
 export function candidateBlock(ctx: AnswerContext, questions: string[], limit = 9): string {
   const target = [ctx.job?.title, ctx.job?.company, compactJd(ctx.job?.description, 1500), ...questions].filter(Boolean).join(' ');
-  const facts = rankFacts(ctx.bank, target, { limit, perTypeLimit: { experience: 5, project: 3, education: 1, certification: 1, achievement: 2, summary: 1 } });
+  const facts = rankFacts(ctx.bank, target, { limit, preferResume: true, perTypeLimit: { experience: 5, project: 3, education: 1, certification: 1, achievement: 2, summary: 1 } });
   const excerpt = ctx.resumeText ? resumeExcerpt(ctx.resumeText, ctx.bank.facts.length < 4 ? 3000 : 2200) : '';
   return [
     `CANDIDATE (verified):\n${renderIdentity(ctx.bank, ctx.profile)}`,
-    `FACTS (cite only these; each line starts with its id):\n${renderFacts(facts)}`,
+    `FACTS (cite only these; each line starts with its id):\n${renderFacts(facts, true)}`,
     excerpt ? `RESUME TEXT (verified):\n${excerpt}` : '',
   ]
     .filter(Boolean)
@@ -186,6 +189,7 @@ const jobBlock = (ctx: AnswerContext): string =>
     .join('\n');
 
 const LONG_RULES =
+  'Use the selected resume for relevant work, education and project examples first. Use saved profile facts or the candidate’s own words to complete the answer when the resume leaves a gap. ' +
   'Start with the answer, in first person. Tie the example to the actual work in this posting when relevant. Use short sentences and a paragraph break when moving from the problem to your evidence. Do not repeat the question or the company pitch. ' +
   'RULES: use ONLY the facts above. Never invent employers, tools, numbers, outcomes or team sizes. Never add steps, causes, techniques, features or results that the facts do not state, even plausible ones. If the facts are thin, write a shorter answer instead of padding it. If the facts cannot answer the question, set "answer" to null and explain in "missing".';
 
@@ -323,10 +327,12 @@ export function hasReadyAnswer(q: QuestionInput, ctx: AnswerContext): boolean {
 
 /** A company name alone is a weak signal. Look for the work and some candidate evidence. */
 function personalizationIssue(type: QuestionType, label: string, draft: string, ctx: AnswerContext): string | undefined {
-  if (!['motivation', 'technical', 'behavioral'].includes(type)) return;
+  if (!['motivation', 'technical', 'behavioral', 'open_ended', 'strengths'].includes(type)) return;
   const asked = extractTechSkills(label);
   const shown = extractTechSkills(draft);
-  if (asked.length && !asked.some((s) => shown.some((k) => sameSkill(k, s)))) {
+  const mentionsSkill = (skill: string) => shown.some((k) => sameSkill(k, skill));
+  const answersSkills = /\bor\b/i.test(label) ? asked.some(mentionsSkill) : asked.every(mentionsSkill);
+  if (asked.length && !answersSkills) {
     return 'Address the specific technology the question asks about using a verified example, or return null.';
   }
   const job = ctx.job;
@@ -338,7 +344,8 @@ function personalizationIssue(type: QuestionType, label: string, draft: string, 
   if (type === 'motivation' && (work.length || title.length) && ![...work, ...title].some((t) => said.has(t))) {
     return 'Name a specific task, product, or technology from this posting and explain why it interests you.';
   }
-  const evidence = [...ctx.bank.facts.map((f) => `${f.title} ${f.text}`), ...ctx.bank.skills, ctx.resumeText ?? '', ctx.profile.preferences?.writing?.aboutMe ?? ''];
+  const writing = ctx.profile.preferences?.writing;
+  const evidence = [...ctx.bank.facts.map((f) => `${f.title} ${f.text}`), ...ctx.bank.skills, ctx.resumeText ?? '', writing?.aboutMe ?? '', writing?.careerGoal ?? '', writing?.headline ?? ''];
   const skillMatch = shown.some((s) => [...ctx.bank.skills].some((k) => sameSkill(k, s)));
   if (!skillMatch && !evidence.some((s) => terms(s).some((t) => said.has(t) && !title.includes(t)))) {
     return 'Connect that work to a real skill, project or result from your profile.';

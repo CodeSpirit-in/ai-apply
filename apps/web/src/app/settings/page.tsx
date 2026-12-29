@@ -3,13 +3,14 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useMutation } from '@tanstack/react-query';
-import { AlertTriangle, CheckCircle2, Eye, EyeOff, KeyRound, ShieldCheck, Trash2, XCircle } from 'lucide-react';
+import { AlertTriangle, Bell, CheckCircle2, Eye, EyeOff, KeyRound, ShieldCheck, Trash2, XCircle } from 'lucide-react';
 import { ACCOUNT_DELETION_GRACE_DAYS } from '@applypilot/config';
 import type { AiKeySummaryDto } from '@applypilot/shared-types';
 import { AppGate } from '@/components/app-gate';
 import { useAuth, useTheme } from '@/components/providers';
 import { Badge, Button, Card, Input } from '@/components/ui';
 import { apiFetch } from '@/lib/api';
+import { useI18n } from '@/lib/i18n';
 
 type ProviderId = 'gemini' | 'groq' | 'nvidia' | 'openai';
 
@@ -65,6 +66,7 @@ export default function SettingsPage() {
 function SettingsContent() {
   const { user, settings, refreshUser } = useAuth();
   const { theme, toggleTheme } = useTheme();
+  const { t } = useI18n();
   const summary: AiKeySummaryDto | undefined = settings?.preferences?.aiKeySummary;
 
   const [aiProvider, setAiProvider] = useState(settings?.aiProvider ?? 'auto');
@@ -234,12 +236,26 @@ function SettingsContent() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">AI Keys & Settings</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">{t('Settings')}</h1>
           <p className="text-sm text-muted-foreground">
             Connect your own AI API keys per account for form filling, dropdown resolution, job matching, and custom answers.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href="/settings/automation"
+            className="inline-flex h-8 items-center gap-2 rounded-lg border border-border px-3 text-xs font-medium transition hover:bg-muted"
+          >
+            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            {t('Automation Settings')}
+          </Link>
+          <Link
+            href="/settings/alerts"
+            className="inline-flex h-8 items-center gap-2 rounded-lg border border-border px-3 text-xs font-medium transition hover:bg-muted"
+          >
+            <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+            {t('Alerts & Rules')}
+          </Link>
           <Badge tone={connectedCount > 0 ? 'green' : 'amber'}>
             <KeyRound className="mr-1 h-3.5 w-3.5 inline" />
             {connectedCount} Personal Key{connectedCount === 1 ? '' : 's'} Connected

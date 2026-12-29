@@ -4,7 +4,7 @@ import React, { createContext, useContext, useEffect, useState } from 'react';
 import { I18nProvider } from '@/lib/i18n';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { UserSettingsDto, UserSummary } from '@applypilot/shared-types';
-import { apiFetch, clearStoredTokens, getStoredTokens, setStoredTokens } from '@/lib/api';
+import { ApiError, apiFetch, clearStoredTokens, getStoredTokens, setStoredTokens } from '@/lib/api';
 import { syncTokensToExtension } from '@/lib/extension-bridge';
 
 interface AuthContextValue {
@@ -63,10 +63,13 @@ export function Providers({ children }: { children: React.ReactNode }) {
       const me = await apiFetch<UserSummary & { settings?: UserSettingsDto }>('/auth/me');
       setUser(me);
       if (me.settings) setSettings(me.settings);
-      void syncTokensToExtension();
-    } catch {
-      clearStoredTokens();
-      setUser(null);
+      void syncTokensToExtension({ userId: me.id });
+    } catch (err) {
+      // Do not wipe a valid session on temporary network errors or server restarts.
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        clearStoredTokens();
+        setUser(null);
+      }
     } finally {
       setIsLoading(false);
     }
@@ -77,9 +80,10 @@ export function Providers({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user?.id) return;
+    const userId = user.id;
     const sync = () => {
-      void syncTokensToExtension();
+      void syncTokensToExtension({ userId });
     };
     const onMessage = (event: MessageEvent) => {
       if (event.source !== window || event.origin !== window.location.origin) return;
@@ -91,21 +95,16 @@ export function Providers({ children }: { children: React.ReactNode }) {
     const onVisibility = () => {
       if (document.visibilityState === 'visible') sync();
     };
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === 'applypilot_access_token' && event.newValue) sync();
-    };
     window.addEventListener('message', onMessage);
     window.addEventListener('focus', sync);
     document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('storage', onStorage);
     sync();
     return () => {
       window.removeEventListener('message', onMessage);
       window.removeEventListener('focus', sync);
       document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('storage', onStorage);
     };
-  }, [user]);
+  }, [user?.id]);
 
   const setSession = (
     accessToken: string,
@@ -117,7 +116,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
     setUser(nextUser);
     if (nextSettings) setSettings(nextSettings);
     setIsLoading(false);
-    void syncTokensToExtension();
+    void syncTokensToExtension({ userId: nextUser.id, force: true });
   };
 
   const logout = async () => {

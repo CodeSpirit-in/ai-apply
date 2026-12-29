@@ -20,6 +20,7 @@ import type {
 import { isPresentDate, monthCandidates, monthName, toIsoDate, yearOf } from './dates';
 import { type FieldResolution, createRowCounter, resolveField } from './form-answers';
 import { countryInText, dialCodeOf, splitPhone, validateOption } from './options';
+import { profileForApplication } from './resume-profile';
 
 function escapeCssAttr(value: string): string {
   if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
@@ -45,10 +46,28 @@ function labelText(el: Element | null | undefined): string {
   return (node.textContent || '').replace(/\s+/g, ' ').trim();
 }
 
-/** Text-like inputs that are not rendered: templates, captcha fields and spam traps. They are not for the user, so not for us. */
+/** Text-like inputs hidden by the page, including templates and spam traps. */
 export function isUnseenTextControl(el: Element): boolean {
   if (!isTag(el, 'textarea') && !(isTag(el, 'input') && !/^(radio|checkbox|file)$/.test((el.getAttribute('type') || '').toLowerCase()))) return false;
   return typeof el.checkVisibility === 'function' && !el.checkVisibility({ visibilityProperty: true });
+}
+
+const CAPTCHA_WIDGET = '.g-recaptcha, .h-captcha, .cf-turnstile';
+const CAPTCHA_LABEL = /^(?:re)?captcha(?:\s+(?:code|response|verification))?\s*(?:\*|\(required\)|:)?$/i;
+const HUMAN_VERIFICATION_PROMPT = /^(?:human\s+verification|verify\s+(?:that\s+)?you\s+are\s+human|i(?:\s+am|['’]m)\s+not\s+a\s+robot)\b/i;
+const CAPTCHA_ENTRY_PROMPT = /^(?:please\s+)?(?:enter|type)\s+(?:the\s+)?(?:captcha|(?:code|characters|letters|digits)\s+(?:shown|from\s+the\s+image))\b/i;
+
+function isCaptchaControl(el: Element, label: string): boolean {
+  return Boolean(el.closest?.(CAPTCHA_WIDGET)) ||
+    /captcha|human[\s_-]*verification/i.test([el.getAttribute?.('id'), el.getAttribute?.('name')].join(' ')) ||
+    [label, el.getAttribute?.('placeholder') ?? ''].some((text) =>
+      [CAPTCHA_LABEL, HUMAN_VERIFICATION_PROMPT, CAPTCHA_ENTRY_PROMPT].some((pattern) => pattern.test(text.trim())),
+    );
+}
+
+export function isManualVerificationControl(el: Element, label: string): boolean {
+  return isCaptchaControl(el, label) || el.getAttribute?.('autocomplete') === 'one-time-code' ||
+    /\b(?:otp|verification code|one[- ]time (?:code|password))\b/i.test(label);
 }
 
 function getRadioOptionLabel(radio: HTMLInputElement, doc: Document): string {
@@ -169,22 +188,23 @@ export function querySelectorAllDeep(root: Document | Element | ShadowRoot, sele
  */
 export function resolveElementLabel(el: Element, doc: Document): string {
   const root = (el.ownerDocument as Document | undefined) ?? doc;
-  const ariaLabel = el.getAttribute('aria-label')?.trim();
-  if (ariaLabel && !/^(select|choose|search)( an? option)?\W*$/i.test(ariaLabel)) return ariaLabel;
+  const tree = (el.getRootNode?.() as Document | ShadowRoot | undefined) ?? root;
 
   const labelledBy = el.getAttribute('aria-labelledby');
   if (labelledBy) {
     const text = labelledBy
       .split(/\s+/)
-      .map((id) => labelText(root.getElementById(id)))
+      .map((id) => labelText(tree.getElementById?.(id) ?? root.getElementById(id)))
       .filter(Boolean)
       .join(' ');
     if (text) return text;
   }
+  const ariaLabel = el.getAttribute('aria-label')?.trim();
+  if (ariaLabel && !/^(select|choose|search)( an? option)?\W*$/i.test(ariaLabel)) return ariaLabel;
 
   const id = el.getAttribute('id');
   if (id) {
-    const text = labelText(root.querySelector(`label[for="${escapeCssAttr(id)}"]`));
+    const text = labelText(tree.querySelector(`label[for="${escapeCssAttr(id)}"]`));
     if (text) return text;
   }
 
@@ -798,6 +818,10 @@ export function controlValue(el: Element): string {
     return PLACEHOLDER_OPTION.test(text) ? '' : text;
   }
   if (isInput(el, 'checkbox') || isInput(el, 'radio')) return el.checked ? 'true' : '';
+  if (el.getAttribute('role') === 'radiogroup') {
+    const selected = el.querySelector('[role="radio"][aria-checked="true"]');
+    return selected ? normalizeActionLabel(selected) : '';
+  }
   if (isInput(el, 'file')) return el.files?.[0]?.name ?? '';
   const typed = isTag(el, 'input') || isTag(el, 'textarea') ? (el.value ?? '').trim() : '';
   if (typed) return typed;
@@ -973,21 +997,25 @@ export async function openDropdownAndReadOptions(
 
 /** The form with the application questions: not the site search or a newsletter box that comes first in the page. */
 function findApplicationForm(doc: Document): Element {
-  const controls = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="search"]), textarea, select';
-  const forms = Array.from(doc.querySelectorAll('form')).filter((f) => f.getAttribute('role') !== 'search');
+  const modal = findOpenApplicationModal(doc);
+  if (modal) return modal;
+  const main = doc.querySelector('main, [role="main"]');
+  const pool = main ?? doc;
+  const forms = querySelectorAllDeep(pool, 'form').filter((f) => !f.closest?.(NON_APPLICATION_REGION) && isRendered(f) && !isUnrelatedForm(f));
   let best: Element | null = null;
   let most = 0;
-  let inForms = 0;
+  const inForms = new Set<Element>();
   for (const f of forms) {
-    const n = f.querySelectorAll(controls).length;
-    inForms += n;
+    const fields = controlsIn(f, doc);
+    fields.forEach((el) => inForms.add(el));
+    const n = fields.length;
     if (n > most) {
       best = f;
       most = n;
     }
   }
-  const loose = doc.querySelectorAll(controls).length - inForms;
-  return best && most >= loose ? best : doc.body;
+  const loose = controlsIn(pool, doc).filter((el) => !inForms.has(el) && !el.closest?.('form')).length;
+  return best && most >= loose ? best : main ?? doc.body;
 }
 
 /** Element behind each detected field, so filling does not have to search the page again. */
@@ -1060,6 +1088,9 @@ function writeControl({ el }: FieldPlan, value: string, doc: Document): void {
   } else if (isInput(el, 'checkbox')) {
     const want = /^(true|yes)$/i.test(value);
     if (el.checked !== want) el.click();
+  } else if (el.getAttribute('role') === 'radiogroup') {
+    const option = ariaRadioOptions(el).find((item) => normalizeActionLabel(item) === value);
+    if (option && option.getAttribute('aria-checked') !== 'true') simulateRealClick(option);
   } else setNativeControlValue(el as HTMLInputElement, value);
   markSet(el);
 }
@@ -1118,7 +1149,7 @@ function fillPlain(plan: FieldPlan, doc?: Document, profile?: CandidateProfileDt
     return value ? { status: 'filled', value, note: noteFor(r, explicit) } : why(r);
   }
 
-  if (isInput(el, 'radio') || isTag(el, 'select')) {
+  if (isInput(el, 'radio') || isTag(el, 'select') || el.getAttribute('role') === 'radiogroup') {
     let options: string[];
     let current: string;
     let untouched: boolean;
@@ -1128,12 +1159,16 @@ function fillPlain(plan: FieldPlan, doc?: Document, profile?: CandidateProfileDt
       current = controlValue(el);
       const preset = all.findIndex((o) => o.defaultSelected);
       untouched = !current || el.selectedIndex === Math.max(preset, 0) || isOurs(el);
-    } else {
+    } else if (isInput(el, 'radio')) {
       const group = radioGroupOf(el, doc);
       options = group.options.length ? group.options : (field.options ?? []);
       const checked = group.radios.find((r) => r.checked);
       current = checked ? getRadioOptionLabel(checked, checked.ownerDocument ?? doc) : '';
       untouched = !checked || isOurs(checked);
+    } else {
+      options = ariaRadioOptions(el).map(normalizeActionLabel).filter(Boolean);
+      current = controlValue(el);
+      untouched = !current || isOurs(el);
     }
     if (!untouched) return { status: 'filled', value: current, note: KEPT };
 
@@ -1722,16 +1757,21 @@ const APPLY_EXCLUDE_TEXT =
   /\b(filter|coupon|promo|code|discount|voucher|changes|settings|theme|language|saved|login|log\s*in|sign\s*in|logout|log\s*out|cancel|reset|withdraw|delete|remove|share|bookmark|save\s+job|unsubscribe|newsletter|cookie|consent|privacy)\b/i;
 
 const APPLY_PRIORITY_RE =
-  /^(?:easy\s*apply|apply\s+now|apply\s+for\s+this\s+(?:job|role|position|opening)|apply\s+for\s+.{2,45}|apply\s+to\s+(?:this\s+)?(?:job|role|position)|apply\s+online|apply\s+here|quick\s*apply|start\s+application|submit\s+application|i'?m\s+interested|apply)$/i;
+  /^(?:easy\s*apply|apply\s+now|apply\s+for\s+this\s+(?:job|role|position|opening)|apply\s+for\s+.{2,45}|apply\s+to\s+(?:this\s+)?(?:job|role|position)|apply\s+online|apply\s+here|quick\s*apply|start\s+application|i'?m\s+interested|apply)$/i;
 
 const REGISTER_PRIORITY_RE =
   /^(?:register\s*&\s*apply|register\s+to\s+apply|register\s+now|register\s+here|register\s+for\s+.{2,40}|enroll\s+now|rsvp\s+now|register)$/i;
 
 function normalizeActionLabel(el: Element): string {
+  const tree = el.getRootNode?.() as Document | ShadowRoot | undefined;
+  const references = (el.getAttribute?.('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+  const labelledBy = references.map((id) => tree?.getElementById?.(id)?.textContent?.trim()).filter(Boolean).join(' ');
   const raw =
-    (el as HTMLInputElement).value ||
-    el.textContent ||
+    labelledBy ||
     el.getAttribute?.('aria-label') ||
+    (el.tagName === 'INPUT' ? (el as HTMLInputElement).value : '') ||
+    el.textContent ||
+    el.getAttribute?.('title') ||
     '';
   return raw
     .replace(/[\u2190-\u21FF\u25B6\u27A1\u2794\u00BB\u203A]/g, ' ')
@@ -1739,9 +1779,30 @@ function normalizeActionLabel(el: Element): string {
     .trim();
 }
 
+const NON_APPLICATION_REGION = 'nav, [role="navigation"], [role="search"], header, [role="banner"]';
+const CONTROL_SELECTOR = 'input, textarea, select, [role="combobox"], button[aria-haspopup="listbox"], [role="radiogroup"]';
+const ACTION_SELECTOR = 'button, input[type="submit"], input[type="button"], [role="button"], a[href], [data-action="next"], [data-step-action="next"]';
+const NEXT_ACTION = /^(?:next(?:\s+(?:step|page|section|screen))?|continue(?:\s+to\s+(?:the\s+)?(?:next(?:\s+step)?|review|application|questions?|(?:personal|contact|education|employment|experience)\s+(?:details|information|history)))?|save\s*(?:&|and)\s*(?:continue|next)|proceed(?:\s+to\s+(?:the\s+)?(?:next(?:\s+step)?|review))?|review(?:\s+(?:your\s+)?application)?|अगला|आगे बढ़ें)$/i;
+const FINAL_ACTION = /^(?:submit(?:\s+(?:(?:your\s+)?application|form|details|response))?|send\s+(?:your\s+)?application|apply\s+and\s+submit|confirm\s+submission|जमा करें)$/i;
+const EXPLICIT_APPLICATION_SUBMIT = /^(?:submit|send)\s+(?:your\s+)?application$|^apply\s+and\s+submit$/i;
+const activeSubmissions = new WeakSet<Document>();
+const pressedSubmitControls = new WeakSet<Element>();
+const NON_APPLICATION_FORM = /\b(?:newsletter|subscribe|search|log[\s_-]*in|sign[\s_-]*in|signin|login|cookie|contact[\s_-]*us|password[\s_-]*reset)\b/i;
+
+export function isRendered(el: Element): boolean {
+  for (let current: Element | null = el; current;) {
+    if (current.hasAttribute?.('hidden') || current.hasAttribute?.('inert') || current.getAttribute?.('aria-hidden') === 'true') return false;
+    const style = current.ownerDocument?.defaultView?.getComputedStyle?.(current);
+    if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) return false;
+    const tree = current.getRootNode?.() as ShadowRoot | undefined;
+    const frame: Element | null | undefined = current.ownerDocument?.defaultView?.frameElement;
+    current = current.parentElement ?? tree?.host ?? frame ?? null;
+  }
+  return true;
+}
+
 function isActionVisible(el: Element): boolean {
-  if (el.getAttribute?.('aria-hidden') === 'true') return false;
-  if ((el as HTMLButtonElement).disabled || el.getAttribute?.('aria-disabled') === 'true') return false;
+  if (!isRendered(el)) return false;
   const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
   if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return false;
   const maybeCheck = (el as HTMLElement).checkVisibility;
@@ -1755,6 +1816,80 @@ function isActionVisible(el: Element): boolean {
   return true;
 }
 
+function isActionEnabled(el: Element): boolean {
+  return !(el as HTMLButtonElement).disabled && !el.matches?.(':disabled') && !el.closest?.('[aria-disabled="true"]');
+}
+
+export function isClickableSubmit(el: Element): el is HTMLElement {
+  return isActionVisible(el) && isActionEnabled(el) && !isTag(el, 'a') && FINAL_ACTION.test(normalizeActionLabel(el));
+}
+
+function ariaRadioOptions(group: Element): Element[] {
+  return querySelectorAllDeep(group, '[role="radio"]').filter((option) => isRendered(option) && isActionEnabled(option));
+}
+
+function isUnrelatedForm(el: Element): boolean {
+  const identity = ['id', 'class', 'aria-label', 'action'].map((attr) => el.getAttribute?.(attr) || '').join(' ');
+  return NON_APPLICATION_FORM.test(identity) || Boolean(el.querySelector?.('input[type="password"]'));
+}
+
+function controlsIn(scope: Document | Element, doc: Document): HTMLElement[] {
+  const associated = (scope as HTMLFormElement).elements;
+  const matches = querySelectorAllDeep(scope, CONTROL_SELECTOR);
+  if (associated) matches.push(...Array.from(associated).filter((el) => el.matches(CONTROL_SELECTOR)));
+  return [...new Set(matches)].filter((el): el is HTMLElement => {
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (/^(hidden|submit|button|reset|search|image|password)$/.test(type) || el.closest?.(NON_APPLICATION_REGION) || el.matches?.(':disabled')) return false;
+    if (el.getAttribute('role') === 'radiogroup' && !ariaRadioOptions(el).length) return false;
+    const owner = (el as HTMLInputElement).form ?? el.closest?.('form');
+    if (owner && isUnrelatedForm(owner)) return false;
+    const hint = ['id', 'name', 'placeholder', 'aria-label'].map((attr) => el.getAttribute(attr) || '').join(' ');
+    const visible = isRendered(type === 'file' ? el.parentElement ?? el : el);
+    return visible && !/\b(search|keyword|coupon|promo|newsletter)\b/i.test(hint) &&
+      !isManualVerificationControl(el, resolveElementLabel(el, doc));
+  });
+}
+
+const HOSTED_APPLICATION = [
+  { host: /^(?:boards|job-boards)(?:\.eu)?\.greenhouse\.io$/, path: /^\/(?:embed\/job_app|[^/]+\/jobs\/\d+)/ },
+  { host: /^jobs(?:\.eu)?\.lever\.co$/, path: /^\/[^/]+\/[a-f0-9-]{32,}(?:\/apply)?\/?$/i },
+  { host: /^jobs\.ashbyhq\.com$/, path: /^\/[^/]+\/[a-f0-9-]{32,}(?:\/application)?\/?$/i },
+  { host: /^docs\.google\.com$/, path: /^\/forms\/d\/(?:e\/)?[^/]+\/viewform\/?$/ },
+];
+
+/** Open a public employer form in its own top-level document when an embedded copy is inaccessible. */
+export function hostedApplicationFrame(doc: Document): URL | undefined {
+  const matches = new Map<string, URL>();
+  for (const frame of querySelectorAllDeep(doc, 'iframe')) {
+    if (!isRendered(frame)) continue;
+    const src = frame.getAttribute('src');
+    if (!src) continue;
+    try {
+      const url = new URL(src, doc.baseURI);
+      if (url.protocol !== 'https:' || url.username || url.password || url.origin === doc.location?.origin) continue;
+      if (HOSTED_APPLICATION.some(({ host, path }) => host.test(url.hostname) && path.test(url.pathname))) matches.set(url.href, url);
+    } catch {
+      // The iframe may have no public URL.
+    }
+  }
+  return matches.size === 1 ? matches.values().next().value : undefined;
+}
+
+export function clickApplicationAction(button: HTMLElement): void {
+  button.scrollIntoView?.({ block: 'center' });
+  if (!isTag(button, 'a') || button.getAttribute('target') !== '_blank' || !/^https?:/i.test((button as HTMLAnchorElement).href || '')) {
+    simulateRealClick(button);
+    return;
+  }
+  // Keep an ordinary job-application link in the tab the user asked us to fill.
+  button.setAttribute('target', '_self');
+  try {
+    simulateRealClick(button);
+  } finally {
+    button.setAttribute('target', '_blank');
+  }
+}
+
 /** Finds an open application modal/dialog containing real form inputs (never search/login/cookie bars). */
 export function findOpenApplicationModal(doc: Document): HTMLElement | null {
   if (typeof doc.querySelectorAll !== 'function') return null;
@@ -1766,51 +1901,106 @@ export function findOpenApplicationModal(doc: Document): HTMLElement | null {
     if (!isActionVisible(modal)) continue;
     const text = (modal.textContent || '').slice(0, 200);
     if (/\b(cookie|privacy\s+settings|sign\s+in|log\s+in\s+to|try\s+premium|newsletter)\b/i.test(text)) continue;
-    const inputs = querySelectorAllDeep(
-      modal,
-      'input:not([type="hidden"]):not([type="search"]):not([type="submit"]):not([type="button"]):not([type="reset"]), textarea, select',
-    ).filter((el) => !el.closest?.('[role="search"], nav, header'));
-    if (inputs.length >= 2) return modal as HTMLElement;
+    const inputs = controlsIn(modal as HTMLElement, doc);
+    if (inputs.length || Array.from(modal.querySelectorAll(ACTION_SELECTOR)).some((el) => FINAL_ACTION.test(normalizeActionLabel(el)))) return modal as HTMLElement;
   }
   return null;
 }
 
 /** Shared form-status reader for custom career sites and generic forms (checks open modal first). */
-export function getGenericFormStatus(doc?: Document): FormStatusResult {
-  if (!doc) return { ready: false, stepSignature: 'no-doc' };
-  const modal = findOpenApplicationModal(doc);
-  const scope = modal ?? (doc.querySelector?.('main form, form, main') ?? doc.body);
-  if (!scope) return { ready: false, stepSignature: 'empty' };
-  const controls = querySelectorAllDeep(
-    scope,
-    'input:not([type="hidden"]):not([type="search"]):not([type="submit"]):not([type="button"]):not([type="reset"]), textarea, select, [role="combobox"], button[aria-haspopup="listbox"]',
-  ).filter((el) => {
-    if (el.closest?.('[role="search"], header, nav')) return false;
-    const hint = `${el.getAttribute?.('id') || ''} ${el.getAttribute?.('name') || ''} ${el.getAttribute?.('placeholder') || ''}`;
-    if (/\b(search|keyword|coupon|promo|newsletter)\b/i.test(hint)) return false;
-    return true;
+function readApplicationStep(doc: Document, customControls?: string) {
+  const scope = findApplicationForm(doc);
+  const modal = scope.closest?.('[role="dialog"], [aria-modal="true"], dialog, .modal');
+  const isForm = isTag(scope, 'form');
+  const controls = controlsIn(scope, doc);
+  const extra = customControls ? querySelectorAllDeep(scope, customControls).filter(isRendered) : [];
+  const buttons = querySelectorAllDeep(scope, ACTION_SELECTOR);
+  if (isForm) {
+    const tree = (scope.getRootNode?.() as Document | ShadowRoot | undefined) ?? scope.ownerDocument ?? doc;
+    const parent = scope.closest?.('main, [role="main"]') ?? scope.parentElement;
+    const soleForm = parent && querySelectorAllDeep(parent, 'form').filter((f) => isRendered(f) && !isUnrelatedForm(f)).length === 1;
+    const externalActions = [...Array.from(tree.querySelectorAll('[form]')), ...(soleForm ? querySelectorAllDeep(parent, ACTION_SELECTOR) : [])];
+    for (const action of externalActions) {
+      if (!action.matches(ACTION_SELECTOR)) continue;
+      const formOwner = (action as HTMLButtonElement).form;
+      if (formOwner === scope || (!formOwner && soleForm && parent?.contains(action) &&
+        !action.closest?.('[role="dialog"], [role="alertdialog"]'))) buttons.push(action);
+    }
+  }
+  const actions = [...new Set(buttons)].filter((el) => {
+    if (el.closest?.(NON_APPLICATION_REGION) || !isActionVisible(el)) return false;
+    const owner = (el as HTMLButtonElement).form ?? el.closest?.('form');
+    return !owner || (isForm ? owner === scope : !isUnrelatedForm(owner));
   });
-  const buttons = querySelectorAllDeep(scope, 'button, input[type="submit"], [role="button"]');
-  const nextBtn = buttons.find((b) => {
-    if (!isActionVisible(b)) return false;
-    const txt = normalizeActionLabel(b);
-    return /^(save\s*(?:&|and)\s*continue|next|continue|proceed|review)$/i.test(txt);
+  const matchesNext = actions.filter((el) => {
+    const name = normalizeActionLabel(el);
+    if (!NEXT_ACTION.test(name)) return false;
+    if (!isTag(el, 'a')) return true;
+    // A link outside the form could be a job-list pager. Only accept an explicitly associated navigation link.
+    return Boolean(el.closest?.('form, [role="dialog"]') || el.getAttribute('rel') === 'next' && controls.length > 0);
   });
-  const submitBtn = buttons.find((b) => {
-    if (!isActionVisible(b)) return false;
-    const txt = normalizeActionLabel(b);
-    return /^submit(\s+(?:application|form|details))?$/i.test(txt);
-  });
-  const heading = scope.querySelector?.('h1, h2, h3')?.textContent?.replace(/\s+/g, ' ').trim() || '';
-  const sig = controls.map((c) => c.getAttribute?.('id') || c.getAttribute?.('name') || c.tagName).join('|');
-  // A single search/subscribe box is not an application form; need >=2 controls (or 1 control inside an open modal / with file input).
-  const hasFile = controls.some((c) => (c.getAttribute?.('type') || '').toLowerCase() === 'file');
-  const ready = Boolean(modal) || controls.length >= 2 || (hasFile && controls.length >= 1);
+  // Prefer the control associated with the form over a surrounding navigation link.
+  const next = matchesNext.find((el) => !isTag(el, 'a') && isActionEnabled(el)) ?? matchesNext.find(isActionEnabled);
+  const final = actions.some((el) => FINAL_ACTION.test(normalizeActionLabel(el)));
+  const submitActions = actions.filter(isClickableSubmit);
+  const submit = submitActions.length === 1 ? submitActions[0] : undefined;
+  const heading = querySelectorAllDeep(scope, 'h1, h2, h3, [role="heading"], legend, [aria-current="step"]').filter(isRendered)
+    .slice(0, 8).map(labelText).join('|');
+  const signature = [...controls, ...extra].map((el) => [
+    el.getAttribute('name') || el.getAttribute('id') || el.tagName,
+    resolveElementLabel(el, el.ownerDocument ?? doc),
+  ].join(':')).join('|');
+  const hasQuestions = controls.length + extra.length > 0;
+  const applicationHeading = /\b(?:job application|review (?:your )?application|application review|application form)\b/i.test(heading);
+  const ready = controls.length + extra.length >= 2 || (hasQuestions && Boolean(modal || isForm && (matchesNext.length || final) ||
+    controls.some((el) => el.getAttribute('type') === 'file'))) ||
+    Boolean((modal || isForm || customControls || applicationHeading) && (matchesNext.length || final));
+  const errorNode = querySelectorAllDeep(scope, '[role="alert"]').find((el) =>
+    isRendered(el) && /\b(?:required|invalid|error|please enter|please select|please upload)\b/i.test(el.textContent || ''));
   return {
-    ready,
-    stepSignature: `${heading}::${sig}`,
-    atFinalReview: Boolean(submitBtn && !nextBtn),
+    controls,
+    next,
+    applicationHeading,
+    submit,
+    blocked: matchesNext.length > 0 && !next,
+    status: {
+      ready,
+      stepSignature: `${doc.location?.pathname ?? ''}${doc.location?.search ?? ''}${doc.location?.hash ?? ''}::${heading}::${signature}`,
+      atFinalReview: ready && final && !matchesNext.length,
+      error: errorNode ? labelText(errorNode).slice(0, 300) : undefined,
+    },
   };
+}
+
+export function getGenericFormStatus(doc?: Document, customControls?: string): FormStatusResult {
+  return doc?.body ? readApplicationStep(doc, customControls).status : { ready: false, stepSignature: 'no-doc' };
+}
+
+export function triggerGenericNextStep(doc?: Document, customControls?: string): TriggerActionResult {
+  if (!doc?.body) return { triggered: false };
+  const { controls, next, blocked, status } = readApplicationStep(doc, customControls);
+  if (!status.ready || status.atFinalReview) return { triggered: false, atFinalReview: status.atFinalReview };
+  if (blocked) return { triggered: false, error: 'Next is disabled. Check the required answers or wait for the upload to finish.' };
+  if (!next) return { triggered: false, error: 'No supported Next or Continue button found on this application step.' };
+  const invalid = controls.find((control) => {
+    const input = control as HTMLInputElement;
+    if (control.getAttribute('aria-required') === 'true' && !controlValue(control)) return true;
+    return input.willValidate && input.validity && !input.validity.valid;
+  });
+  if (invalid) {
+    return { triggered: false, error: `${resolveElementLabel(invalid, invalid.ownerDocument)}: ${(invalid as HTMLInputElement).validationMessage || 'check this required field'}` };
+  }
+  clickApplicationAction(next as HTMLElement);
+  return { triggered: true };
+}
+
+export function applicationReceiptVisible(doc: Document): boolean {
+  const receipt = /\b(?:application (?:has been |was )?(?:successfully )?(?:submitted|received|sent)|thank you for (?:applying|your application)|your response has been recorded)\b/i;
+  const confirmation = (line: string) => receipt.test(line) && !/\b(?:not|unable|failed|error|cannot|could not)\b/i.test(line);
+  const nodes = querySelectorAllDeep(doc, 'h1, h2, [role="heading"], [role="status"], [role="alert"], .freebirdFormviewerViewResponseConfirmationMessage, [data-automation-id="applicationConfirmation"]');
+  if (nodes.some((el) => isRendered(el) && confirmation(labelText(el)))) return true;
+  const body = (doc.body?.textContent ?? '').replace(/\s+/g, ' ').trim();
+  return /^your response has been recorded[.!]?$|^your application (?:has been |was )?(?:successfully )?(?:submitted|received|sent)[.!]?$/i.test(body);
 }
 
 /**
@@ -1830,7 +2020,7 @@ export function findApplyOrRegisterButton(doc: Document): HTMLElement | null {
 
   for (const el of candidates) {
     if (el.closest?.('header, nav, footer, [role="search"], [class*="cookie" i], [class*="filter" i]')) continue;
-    if (!isActionVisible(el)) continue;
+    if (!isActionVisible(el) || !isActionEnabled(el)) continue;
 
     const text = normalizeActionLabel(el);
     const aria = (el.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim();
@@ -1863,6 +2053,10 @@ export abstract class BaseATSAdapter implements ATSAdapter {
   abstract detect(url: string, doc?: Document): Promise<boolean>;
   abstract extractJobDetails(url: string, doc?: Document): Promise<JobDetails>;
 
+  hasVisibleVerification(doc?: Document): boolean {
+    return this.detectCaptchaOrAuth(doc).hasCaptcha;
+  }
+
   protected detectCaptchaOrAuth(doc?: Document): { hasCaptcha: boolean; requiresAuth: boolean } {
     if (!doc) return { hasCaptcha: false, requiresAuth: false };
 
@@ -1887,16 +2081,19 @@ export abstract class BaseATSAdapter implements ATSAdapter {
       return true;
     };
 
-    const challengeNodes = Array.from(
-      doc.querySelectorAll(
-        'iframe[src*="recaptcha/api2/anchor"], iframe[src*="recaptcha/api2/bframe"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"], .g-recaptcha, .h-captcha, .cf-turnstile, img[src*="captcha" i], canvas[id*="captcha" i], input[name*="captcha" i], input[id*="captcha" i]',
-      ),
+    const challengeNodes = querySelectorAllDeep(
+      doc,
+      `iframe[src*="recaptcha/api2/anchor"], iframe[src*="recaptcha/api2/bframe"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"], ${CAPTCHA_WIDGET}, img[src*="captcha" i], canvas[id*="captcha" i], input[name*="captcha" i], input[id*="captcha" i]`,
     );
-    const hasCaptcha = challengeNodes.some(isVisibleChallenge);
+    const hasCaptcha = challengeNodes.some((el) => isRendered(el) && isVisibleChallenge(el)) ||
+      querySelectorAllDeep(doc, 'input:not([type="hidden"]), textarea').some((el) =>
+        isRendered(el) && isVisibleChallenge(el) && isCaptchaControl(el, resolveElementLabel(el, doc)),
+      );
 
-    const requiresAuth =
-      Boolean(doc.querySelector('input[type="password"]')) &&
+    const codePrompt = querySelectorAllDeep(doc, 'input[autocomplete="one-time-code"]').some(isRendered);
+    const passwordPrompt = querySelectorAllDeep(doc, 'input[type="password"]').some(isRendered) &&
       !Boolean(doc.querySelector('input[type="file"], textarea'));
+    const requiresAuth = codePrompt || passwordPrompt;
     return { hasCaptcha, requiresAuth };
   }
 
@@ -1913,13 +2110,11 @@ export abstract class BaseATSAdapter implements ATSAdapter {
 
     const { hasCaptcha, requiresAuth } = this.detectCaptchaOrAuth(doc);
     const form = findApplicationForm(doc);
-    const screenText = (doc.querySelector('main, form')?.textContent || doc.body?.innerText || '')
+    const screenText = hasCaptcha ? undefined : (doc.querySelector('main, form')?.textContent || doc.body?.innerText || '')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 4500);
-    const elements = Array.from(
-      form.querySelectorAll('input, textarea, select, button[aria-haspopup="listbox"]'),
-    ) as HTMLElement[];
+    const elements = controlsIn(form, doc);
 
     const fields: FormField[] = [];
     const customQuestions: FormField[] = [];
@@ -1931,9 +2126,13 @@ export abstract class BaseATSAdapter implements ATSAdapter {
       const isListButton = isTag(el, 'button');
       if (!isListButton && ['hidden', 'submit', 'button', 'reset', 'search', 'image', 'password'].includes(inputType)) continue;
       if (isUnseenTextControl(el)) continue;
+      const label = resolveElementLabel(el, doc);
+      if (isManualVerificationControl(el, label)) continue;
 
       if (inputType === 'radio' && isInput(el)) {
-        const group = extractRadioGroupInfo(el, doc, form);
+        const radioScope = el.form ?? el.closest('fieldset, [role="radiogroup"]') ?? el.parentElement ?? form;
+        const group = extractRadioGroupInfo(el, el.ownerDocument ?? doc, radioScope);
+        if (isManualVerificationControl(el, group.label)) continue;
         const radioKey = `radio:${group.groupKey}`;
         if (seenIds.has(radioKey)) continue;
         seenIds.add(radioKey);
@@ -1961,7 +2160,6 @@ export abstract class BaseATSAdapter implements ATSAdapter {
         continue;
       }
 
-      const label = resolveElementLabel(el, doc);
       const id = el.getAttribute('id') || el.getAttribute('name') || fallbackFieldId(this.platform.toLowerCase(), index, label);
       if (seenIds.has(id)) continue;
       seenIds.add(id);
@@ -1979,7 +2177,7 @@ export abstract class BaseATSAdapter implements ATSAdapter {
       else if (inputType === 'tel') type = 'tel';
       else if (inputType === 'url') type = 'url';
       else if (inputType === 'number') type = 'number';
-      else if (inputType === 'radio') type = 'radio';
+      else if (inputType === 'radio' || el.getAttribute('role') === 'radiogroup') type = 'radio';
       else if (inputType === 'checkbox') type = 'checkbox';
       else if (inputType === 'file') type = 'file';
       else if (inputType === 'date') type = 'date';
@@ -1989,7 +2187,7 @@ export abstract class BaseATSAdapter implements ATSAdapter {
           ? Array.from((el as HTMLSelectElement).options)
               .map((opt) => opt.text.trim())
               .filter(Boolean)
-          : undefined;
+          : type === 'radio' ? ariaRadioOptions(el).map(normalizeActionLabel).filter(Boolean) : undefined;
 
       const semanticKey = inferSemanticKey(label, name, type, detectFormSection(el));
 
@@ -2082,6 +2280,7 @@ export abstract class BaseATSAdapter implements ATSAdapter {
       items: Array<{ id: string; label: string; desiredValue: string; options: string[] }>,
     ) => Promise<Array<string | null>>,
   ): Promise<FillResult> {
+    profile = profileForApplication(profile, resume?.parsedData);
     const schema = await this.detectForm(doc);
     const warnings: string[] = [];
     if (schema.hasCaptcha) {
@@ -2147,7 +2346,16 @@ export abstract class BaseATSAdapter implements ATSAdapter {
       const detached = plans.some((p) => p.el && p.el.isConnected === false);
       const freshSchema = await this.detectForm(doc);
       if (detached || uploadedPopupsClicked.length > 0 || freshSchema.fields.length > schema.fields.length) {
-        plans = this.planFields(freshSchema, profile, answers, doc);
+        const originals = new Map(schema.fields.map((field) => [field.id, field]));
+        const currentAnswers = { ...answers };
+        for (const field of freshSchema.fields) {
+          const old = originals.get(field.id);
+          if (old && (old.label !== field.label || old.type !== field.type)) {
+            delete currentAnswers[field.id];
+            delete currentAnswers[field.name];
+          }
+        }
+        plans = this.planFields(freshSchema, profile, currentAnswers, doc);
         outcomes.clear();
         for (const plan of plans) {
           if (plan.field.type === 'file') {
@@ -2218,11 +2426,20 @@ export abstract class BaseATSAdapter implements ATSAdapter {
         warnings.push(`Clicked "${latePopups[0]}" on a form confirmation popup.`);
         await nextTask();
       }
-      const existingIds = new Set(plans.map((p) => p.field.id));
+      const existing = new Map(plans.map((p) => [p.field.id, p.field]));
       const postSchema = await this.detectForm(doc);
-      const revealed = postSchema.fields.filter((f) => f.type !== 'file' && !existingIds.has(f.id));
+      const revealed = postSchema.fields.filter((f) => {
+        const old = existing.get(f.id);
+        return f.type !== 'file' && (!old || old.label !== f.label || old.type !== f.type);
+      });
       if (revealed.length > 0) {
-        const extraPlans = this.planFields({ ...postSchema, fields: revealed }, profile, answers, doc);
+        const extraPlans = this.planFields({ ...postSchema, fields: revealed }, profile, {}, doc);
+        const replaced = new Set(revealed.map((f) => f.id));
+        const present = new Set(postSchema.fields.map((f) => f.id));
+        for (const plan of plans) {
+          if (replaced.has(plan.field.id) || !present.has(plan.field.id)) outcomes.delete(plan);
+        }
+        plans = plans.filter((plan) => outcomes.has(plan));
         const extraDropdowns: FieldPlan[] = [];
         for (const plan of extraPlans) {
           const { field, el } = plan;
@@ -2281,7 +2498,7 @@ export abstract class BaseATSAdapter implements ATSAdapter {
         filledCount += 1;
         details.push({ ...base, value: o.value, status: 'FILLED', ...(o.note ? { reason: o.note } : {}) });
       } else if (o.status === 'review') {
-        if (field.required && field.type !== 'file' && plan.el && !controlValue(plan.el)) missingFields.push(field.label);
+        if (field.required && (!plan.el || !controlValue(plan.el))) missingFields.push(field.label);
         details.push({ ...base, value: o.value, status: 'NEEDS_REVIEW', reason: o.reason });
       } else {
         if (field.required) missingFields.push(field.label);
@@ -2305,16 +2522,34 @@ export abstract class BaseATSAdapter implements ATSAdapter {
   }
 
   getFormStatus(doc?: Document): FormStatusResult {
-    const hasFields = Boolean(doc?.querySelector('form, input, textarea, select'));
-    return { ready: hasFields, stepSignature: hasFields ? 'form-ready' : 'empty' };
+    if (doc && this.detectCaptchaOrAuth(doc).requiresAuth) {
+      return { ready: false, stepSignature: 'auth-required', error: 'Complete sign-in or verification on the application site, then run Autofill again.' };
+    }
+    return getGenericFormStatus(doc);
   }
 
-  triggerApply(_doc?: Document): TriggerActionResult {
-    return { triggered: false };
+  triggerApply(doc?: Document): TriggerActionResult {
+    if (!doc) return { triggered: false };
+    const status = this.getFormStatus(doc);
+    if (status.ready) return { triggered: true };
+    if (status.error) return { triggered: false, error: status.error };
+    const button = findApplyOrRegisterButton(doc);
+    if (button) {
+      clickApplicationAction(button);
+      return { triggered: true };
+    }
+    const embed = hostedApplicationFrame(doc);
+    if (embed && doc.defaultView) {
+      doc.defaultView.location.assign(embed.href);
+      return { triggered: true };
+    }
+    return { triggered: false, error: 'Application form not found. Open the employer’s form directly, then run Autofill.' };
   }
 
-  triggerNextStep(_doc?: Document): TriggerActionResult {
-    return { triggered: false };
+  triggerNextStep(doc?: Document): TriggerActionResult {
+    const { hasCaptcha, requiresAuth } = this.detectCaptchaOrAuth(doc);
+    if (requiresAuth || hasCaptcha) return { triggered: false, error: requiresAuth ? 'Sign in to the application site to continue.' : 'Complete the verification shown on the page to continue.' };
+    return triggerGenericNextStep(doc);
   }
 
   async prepareForm(_doc?: Document): Promise<boolean> {
@@ -2336,21 +2571,34 @@ export abstract class BaseATSAdapter implements ATSAdapter {
 
     if (doc) {
       for (const field of schema.fields) {
-        if (!field.required || !field.selectorHint) continue;
+        if (!field.selectorHint) continue;
         const el = fieldElements.get(field) ?? querySelectorDeep(doc, field.selectorHint);
-        if (!el) continue;
+        if (!el || el.matches?.(':disabled')) continue;
+        const input = el as HTMLInputElement;
         const empty = isInput(el, 'radio') ? !checkedRadio(el, doc) : !controlValue(el);
-        if (empty) {
+        if ((field.required && empty) || (input.willValidate && input.validity && !input.validity.valid)) {
           missingRequiredFields.push(field.label);
         }
       }
     }
 
     return {
-      valid: missingRequiredFields.length === 0 && !schema.hasCaptcha,
+      valid: missingRequiredFields.length === 0 && !schema.hasCaptcha && !schema.requiresAuth,
       missingRequiredFields,
       warnings,
     };
+  }
+
+  protected finalSubmitControl(doc: Document): HTMLElement | null {
+    const step = readApplicationStep(doc, this.platform === 'GOOGLE_FORMS' ? '[role="listitem"]' : undefined);
+    if (!step.status.atFinalReview || !step.submit || step.status.error) return null;
+    const knownSubmissionForm = ['GREENHOUSE', 'LEVER', 'ASHBY', 'GOOGLE_FORMS'].includes(this.platform);
+    if (!knownSubmissionForm && !step.applicationHeading && !EXPLICIT_APPLICATION_SUBMIT.test(normalizeActionLabel(step.submit))) {
+      const applicationPath = /\/(?:apply|careers?|jobs?|positions?|application)(?:[/?#-]|$)/i.test(doc.location?.pathname ?? '');
+      const resumeControl = step.controls.some((el) => el.getAttribute('type') === 'file' && /\b(?:resume|cv)\b/i.test(resolveElementLabel(el, doc)));
+      if (!applicationPath || !resumeControl) return null;
+    }
+    return step.submit;
   }
 
   async submitApplication(
@@ -2358,6 +2606,8 @@ export abstract class BaseATSAdapter implements ATSAdapter {
     explicitUserApproval: boolean,
     doc?: Document,
   ): Promise<SubmissionResult> {
+    const originalUrl = doc?.location?.href;
+    const originalStep = doc?.documentElement && this.getFormStatus(doc).stepSignature;
     const validation = await this.validateForm(doc);
     if (!validation.valid) {
       return {
@@ -2396,18 +2646,27 @@ export abstract class BaseATSAdapter implements ATSAdapter {
     }
 
     // RESTRICTED_AUTOMATION with explicitUserApproval === true and supportsAutoSubmit === true
-    if (doc) {
-      const submitBtn = doc.querySelector(
-        'button[type="submit"], input[type="submit"]',
-      ) as HTMLElement | null;
-      if (submitBtn) {
-        submitBtn.click();
-        return {
-          submitted: true,
-          mode,
-          status: 'SUBMITTED',
-          message: `Triggered guarded submission on ${this.displayName}.`,
-        };
+    if (doc && (doc.location?.href !== originalUrl || (originalStep && this.getFormStatus(doc).stepSignature !== originalStep))) {
+      return { submitted: false, mode, status: 'BLOCKED', message: 'The application changed during validation. Review the current step before submitting.' };
+    }
+    if (doc?.body && activeSubmissions.has(doc)) {
+      return { submitted: false, mode, status: 'BLOCKED', message: 'Submission is already in progress. Check the application site for confirmation.' };
+    }
+    const submit = doc?.body ? this.finalSubmitControl(doc) : null;
+    if (doc && submit) {
+      if (pressedSubmitControls.has(submit) || applicationReceiptVisible(doc)) {
+        return { submitted: false, mode, status: 'BLOCKED', message: 'A previous submission may already exist. Check the application site before retrying.' };
+      }
+      activeSubmissions.add(doc);
+      pressedSubmitControls.add(submit);
+      try {
+        clickApplicationAction(submit);
+        const received = await waitFor(doc, () => applicationReceiptVisible(doc), 4500);
+        return received
+          ? { submitted: true, mode, status: 'SUBMITTED', message: 'The application site confirmed receipt.' }
+          : { submitted: false, mode, status: 'MANUAL_REQUIRED', message: 'Submit was pressed. Check the application site for confirmation before trying again.' };
+      } finally {
+        activeSubmissions.delete(doc);
       }
     }
 

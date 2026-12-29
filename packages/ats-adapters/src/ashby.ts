@@ -9,12 +9,12 @@ import { BaseATSAdapter } from './base';
  * Extraction:
  *  - Extracts title, company slug, location, and job description via semantic headings.
  * Automation Policy:
- *  - Supports semantic autofill; requires user review & manual submission click.
+ *  - Supports semantic autofill and guarded final submission after applicant approval.
  */
 export class AshbyAdapter extends BaseATSAdapter {
   readonly platform: ATSPlatform = 'ASHBY';
   readonly displayName = 'Ashby';
-  readonly supportsAutoSubmit = false;
+  readonly supportsAutoSubmit = true;
 
   async detect(url: string, doc?: Document): Promise<boolean> {
     if (url.toLowerCase().includes('jobs.ashbyhq.com')) return true;

@@ -340,6 +340,23 @@ describe('what reaches the email prompt', () => {
 });
 
 describe('model calls', () => {
+  it('rewrites cold drafts that imply an unconfirmed application or prior discussion', async () => {
+    const falseOpening = goodBody.replace('I saw the Backend Engineer opening', 'As we discussed, I already applied for the Backend Engineer opening');
+    const provider = fake((call) => ({ subject: 'Backend Engineer | Node.js', body: call === 1 ? falseOpening : goodBody }));
+    const out = await writeOutreach(base, { provider, bank, profile });
+    expect(provider.calls[1]).toContain('has not confirmed a submitted application');
+    expect(provider.calls[1]).toContain('without implying a prior conversation');
+    expect(out?.body).toContain('40%');
+    expect(out?.body).not.toMatch(/already applied|we discussed/i);
+  });
+
+  it('requires a specific example when naming a past employer adds no evidence', async () => {
+    const vague = "Hi Priya,\n\nI'm interested in your Backend Engineer opening at Northwind. I worked at Orbit and would bring a thoughtful approach to the role.\n\nWould you be open to a short call?";
+    const provider = fake((call) => ({ subject: 'Backend Engineer at Northwind', body: call === 1 ? vague : goodBody }));
+    const out = await writeOutreach(base, { provider, bank, profile });
+    expect(provider.calls[1]).toContain('one concrete achievement');
+    expect(out?.body).toContain('40%');
+  });
   it('a good first draft costs exactly one call', async () => {
     const provider = fake(() => ({ subject: 'Backend Engineer - order-sync work', subjects: [], body: goodBody }));
     const out = await writeOutreach(base, { provider, bank, profile });

@@ -3,7 +3,7 @@
  * few calls as sensible: short fields in one compact call per batch, long questions drafted together, all in parallel
  * under one cap. Every value is validated before it leaves the API.
  */
-import { countInternships } from '@applypilot/ats-adapters';
+import { countInternships, plainLabel, profileForApplication } from '@applypilot/ats-adapters';
 import type { FormField } from '@applypilot/shared-types';
 import { sanitizeUntrusted, wrapUntrusted } from '../../common/ai-guard';
 import type { AIProvider } from '../ai-provider';
@@ -23,6 +23,7 @@ import {
 import { checkGrounding } from './grounding';
 import { normalizeQuestion } from './answer-bank';
 import { extractSkills, sameSkill } from './skills';
+import { candidateSupportsValue } from './fact-bank';
 import { compactJd } from './jd-brief';
 import { TASK_CONFIG, parseJsonLoose } from './pipeline';
 
@@ -59,6 +60,23 @@ interface Pending {
 
 const fieldQ = (f: FormField) => ({ label: f.label, fieldType: f.type, options: f.options, maxLength: f.maxLength, placeholder: f.placeholder });
 
+/** An explicitly labelled line can answer a short field even when the resume parser missed it. */
+function resumeLineAnswer(field: FormField, lines: string[]): string | null {
+  if (!['text', 'select'].includes(field.type) || /\b(?:password|secret|api key|access token|private key|bank account|card number)\b/i.test(field.label)) return null;
+  const label = plainLabel(field.label);
+  const cap = Math.min(field.maxLength || 120, 160);
+  const values = new Set<string>();
+  for (const line of lines) {
+    const match = line.match(/^\s*(?:[-•]\s*)?([^:]{2,100}):\s*(.{1,160})$/);
+    if (!match || plainLabel(match[1]) !== label) continue;
+    const value = sanitizeUntrusted(match[2], 160).text;
+    if (!value || value.length > cap || /^(?:unknown|not specified|n\/?a|none|-)$/i.test(value)) continue;
+    const accepted = validateOption(value, field.options);
+    if (accepted) values.add(accepted);
+  }
+  return values.size === 1 ? [...values][0] : null;
+}
+
 /** Same provider, but at most `max` model calls at a time across every part of the form. */
 function withCallLimit(provider: AIProvider, max: number): AIProvider {
   let active = 0;
@@ -87,7 +105,7 @@ const chunk = <T>(items: T[], size: number): T[][] => {
 function buildShortPrompt(batch: Pending[], ctx: FormFillContext): string {
   return [
     'Fill each form field using ONLY the verified data below (both FACTS and RESUME TEXT). Return JSON {"values": {"<fieldId>": string|null}, "evidence": {"<fieldId>": "<fact id or resume>"}}.',
-    'Rules: for fields with options, return ONE option exactly as written. If a field has "known", that is the true value: pick the option closest to it. For remaining unanswered options or short fields, check RESUME TEXT too and pick the closest truthful option supported by the resume. Text fields: at most one short sentence. Unknown or not in the data/resume: null (never guess, never invent numbers, names or dates).',
+    'Check the selected resume first, including its text excerpt. Use profile facts to fill gaps. For fields with options, return one exact option only when the candidate’s evidence supports it. A "known" value is authoritative. Keep text answers to one short sentence. Return null when the candidate has not supplied the requested fact.',
     'For Yes/No fields answer "Yes" only when one fact or the resume text proves it and give that fact id (or "resume") in "evidence"; otherwise null. A missing skill is null, not "No".',
     'Do not include salary, notice period or demographic data.',
     `Fields: ${JSON.stringify(
@@ -118,18 +136,22 @@ export async function mapFormFields(fields: FormField[], input: FormFillContext,
   };
 
   // ---- 1. everything saved data can answer --------------------------------------------------------------------
-  const resolved = resolveFields(fields, input.profile);
+  const profile = profileForApplication(input.profile, input.resumeData);
+  const resolved = resolveFields(fields, profile);
+  const resumeLines = (input.resumeText ?? '').slice(0, 30000).split(/\r?\n/);
   const shortFields: Pending[] = [];
   const longFields: Pending[] = [];
   for (const f of fields) {
     const r = resolved.get(f.id)!;
     if (r.type === 'file') continue;
-    if (r.answer) {
-      out.mappedValues[f.id] = r.answer;
+    const fromResume = !r.answer && r.needsAi && r.type === 'identity' ? resumeLineAnswer(f, resumeLines) : null;
+    const answer = r.answer ?? fromResume;
+    if (answer) {
+      out.mappedValues[f.id] = answer;
       out.details[f.id] = { type: r.type, source: 'structured', confidence: r.confidence ?? 'HIGH' };
       if (r.confidence === 'MEDIUM') out.needsReview.push(f.label);
     } else if (r.needsAi) (isLongType(r.type) ? longFields : shortFields).push({ f, type: r.type, known: r.known });
-    else leaveEmpty(f, r.missing ?? 'not in your profile');
+    else leaveEmpty(f, r.missing ?? 'not in your resume or profile');
   }
   const finish = () => {
     // Independently drafted answers can repeat across parallel batches. Keep only the first
@@ -159,7 +181,7 @@ export async function mapFormFields(fields: FormField[], input: FormFillContext,
     return finish();
   }
 
-  const ctx: FormFillContext = { ...input, provider: withCallLimit(input.provider, LLM_CONCURRENCY), useCache: true };
+  const ctx: FormFillContext = { ...input, profile, provider: withCallLimit(input.provider, LLM_CONCURRENCY), useCache: true };
 
   // ---- 2. short fields: one compact, fact-based call per batch ---------------------------------------------------
   const runShort = async (batch: Pending[]) => {
@@ -175,7 +197,7 @@ export async function mapFormFields(fields: FormField[], input: FormFillContext,
       for (const { f } of batch) leaveEmpty(f, 'AI is not available right now');
       return;
     }
-    for (const { f, type } of batch) {
+    for (const { f, type, known } of batch) {
       const raw = values[f.id];
       let value = validateOption(typeof raw === 'string' ? raw.trim() : null, f.options);
       if (value && type === 'yes_no') {
@@ -193,10 +215,11 @@ export async function mapFormFields(fields: FormField[], input: FormFillContext,
           ? asked.every((skill) => shown.some((s) => sameSkill(s, skill)))
           : labelWords.some((w) => proofWords.has(w));
         if (!/^\s*(yes|y|true)\b/i.test(value) || !relevant || /\b\d+\+?\s*(?:years?|yrs?|months?)\b/i.test(f.label)) value = null;
-      } else if (value && !f.options?.length) {
-        // Free-text values are checked against the facts as well (numbers, skills, employers).
-        const g = checkGrounding(value, ctx.bank, { allowNames: [ctx.job?.company ?? '', ctx.job?.title ?? ''], contextText: ctx.job?.description });
-        if (!g.ok) value = null;
+      } else if (value) {
+        const knownOption = known ? validateOption(known, [value]) === value : false;
+        // The posting supplies context, but it cannot verify any value about the candidate.
+        if (!knownOption && !candidateSupportsValue(ctx.bank, value)) value = null;
+        else if (!f.options?.length && !checkGrounding(value, ctx.bank).ok) value = null;
       }
       if (!value) {
         leaveEmpty(f, 'not in your profile or resume');
@@ -237,12 +260,10 @@ export async function mapFormFields(fields: FormField[], input: FormFillContext,
     return finish();
   }
 
-  const now = longFields.slice(0, MAX_LONG_PER_CALL);
-  for (const { f } of longFields.slice(MAX_LONG_PER_CALL)) leaveEmpty(f, 'too many long questions on one page');
-  const letters = now.filter((p) => p.type === 'cover_letter');
-  const questions = now.filter((p) => p.type !== 'cover_letter');
+  const letters = longFields.filter((p) => p.type === 'cover_letter');
+  const questions = longFields.filter((p) => p.type !== 'cover_letter');
   // Up to four questions run as separate parallel calls (fastest); more are spread over four calls.
-  const perCall = Math.max(1, Math.ceil(questions.length / LLM_CONCURRENCY));
+  const perCall = Math.max(1, Math.min(MAX_LONG_PER_CALL / LLM_CONCURRENCY, Math.ceil(questions.length / LLM_CONCURRENCY)));
   await Promise.all([...chunk(shortFields, BATCH).map(runShort), ...chunk(questions, perCall).map(runLong), ...letters.map((p) => runLong([p]))]);
   return finish();
 }

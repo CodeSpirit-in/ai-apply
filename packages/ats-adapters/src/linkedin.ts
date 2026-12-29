@@ -11,10 +11,14 @@ import type {
 import {
   BaseATSAdapter,
   closeDropdown,
+  clickApplicationAction,
   extractRadioGroupInfo,
   fallbackFieldId,
   inferSemanticKey,
+  isManualVerificationControl,
   isUnseenTextControl,
+  isRendered,
+  isClickableSubmit,
   lengthLimit,
   detectFormSection,
   openDropdownAndReadOptions,
@@ -36,6 +40,7 @@ function isHtmlElement(el: unknown): el is HTMLElement {
 
 function isElementVisible(el: Element): boolean {
   if (!isHtmlElement(el)) return false;
+  if (!isRendered(el)) return false;
   if (el.hasAttribute?.('hidden') || el.getAttribute?.('aria-hidden') === 'true') return false;
   const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
   if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
@@ -191,7 +196,12 @@ function getModalStepSignature(modal: HTMLElement): string {
   const heading =
     modal.querySelector('h2, h3, .jobs-easy-apply-form-section__grouping, .t-16.t-bold')?.textContent?.trim() || '';
   const ids = Array.from(modal.querySelectorAll('input, textarea, select'))
-    .map((el) => el.getAttribute('id') || el.getAttribute('name') || el.tagName)
+    .filter(isRendered)
+    .map((el) => {
+      const owner = el.ownerDocument ?? modal.ownerDocument;
+      const id = el.getAttribute('id') || el.getAttribute('name') || el.tagName;
+      return owner ? id + ':' + resolveElementLabel(el, owner) : id;
+    })
     .join('|');
   const submitBtn = modal.querySelector('button[aria-label*="Submit application"]') ? 'SUBMIT' : '';
   return `${heading}::${ids}::${submitBtn}`;
@@ -210,7 +220,7 @@ function getModalStepSignature(modal: HTMLElement): string {
 export class LinkedInAdapter extends BaseATSAdapter {
   readonly platform: ATSPlatform = 'LINKEDIN';
   readonly displayName = 'LinkedIn';
-  readonly supportsAutoSubmit = false;
+  readonly supportsAutoSubmit = true;
 
   async detect(url: string, doc?: Document): Promise<boolean> {
     const lower = url.toLowerCase();
@@ -250,11 +260,15 @@ export class LinkedInAdapter extends BaseATSAdapter {
   override triggerApply(doc?: Document): TriggerActionResult {
     if (!doc) return { triggered: false };
     if (findEasyApplyModal(doc)) return { triggered: true };
-    const btn = findEasyApplyButton(doc);
-    if (!btn) return { triggered: false, error: 'Easy Apply button not found on the selected job pane' };
+    const details = doc.querySelector('.jobs-search__job-details, .jobs-details__main-content, .scaffold-layout__detail, .job-view-layout');
+    const external = details && Array.from(details.querySelectorAll<HTMLAnchorElement>('a[href]')).find((link) => {
+      if (!isElementVisible(link) || link.closest('nav, header') || !/^apply(?: now| on company (?:site|website))?$/i.test((link.getAttribute('aria-label') || link.textContent || '').trim())) return false;
+      return link.protocol === 'https:' && (link.origin !== doc.location?.origin || /^\/jobs\/view\/externalApply\//i.test(link.pathname));
+    });
+    const btn = findEasyApplyButton(doc) ?? external;
+    if (!btn) return { triggered: false, error: 'Open Easy Apply or the employer’s external application on the selected posting.' };
 
-    btn.scrollIntoView?.({ block: 'center' });
-    simulateRealClick(btn);
+    clickApplicationAction(btn);
     return { triggered: true };
   }
 
@@ -267,11 +281,20 @@ export class LinkedInAdapter extends BaseATSAdapter {
     const modal = findEasyApplyModal(doc);
     if (!modal) return { triggered: false };
     const nextBtn = findLinkedInNextButton(modal);
-    if (!nextBtn) return { triggered: false };
+    if (!nextBtn) return { triggered: false, error: status.error ?? 'LinkedIn’s Next or Review button is unavailable. Check the current answers.' };
 
     nextBtn.scrollIntoView?.({ block: 'center' });
     simulateRealClick(nextBtn);
     return { triggered: true };
+  }
+
+  protected override finalSubmitControl(doc: Document): HTMLElement | null {
+    const modal = findEasyApplyModal(doc);
+    const status = this.getFormStatus(doc);
+    if (!modal || !status.atFinalReview || status.error || findLinkedInNextButton(modal)) return null;
+    const candidates = querySelectorAllDeep(modal, 'button').filter((button) =>
+      /^(?:submit application)$/i.test((button.getAttribute('aria-label') || button.textContent || '').trim()) && isClickableSubmit(button));
+    return candidates.length === 1 ? candidates[0] as HTMLElement : null;
   }
 
   override async prepareForm(doc?: Document): Promise<boolean> {
@@ -400,7 +423,7 @@ export class LinkedInAdapter extends BaseATSAdapter {
     const modalDoc = modal.ownerDocument || doc;
     const { hasCaptcha, requiresAuth } = this.detectCaptchaOrAuth(modalDoc);
     const scope = modal;
-    const screenText = (modal.textContent || '')
+    const screenText = hasCaptcha ? undefined : (modal.textContent || '')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 4500);
@@ -426,9 +449,12 @@ export class LinkedInAdapter extends BaseATSAdapter {
       if (el.closest('[role="search"], .search-global-typeahead')) continue;
 
       if (isUnseenTextControl(el)) continue;
+      const rawLabel = resolveElementLabel(el, modalDoc);
+      if (isManualVerificationControl(el, rawLabel)) continue;
 
       if (inputType === 'radio') {
         const group = extractRadioGroupInfo(el as HTMLInputElement, modalDoc, scope);
+        if (isManualVerificationControl(el, group.label)) continue;
         const radioKey = `radio:${group.groupKey}`;
         if (seen.has(radioKey)) continue;
         seen.add(radioKey);
@@ -457,7 +483,6 @@ export class LinkedInAdapter extends BaseATSAdapter {
         continue;
       }
 
-      const rawLabel = resolveElementLabel(el, modalDoc);
       const id = el.getAttribute('id') || el.getAttribute('name') || fallbackFieldId('li', idx, rawLabel);
       if (seen.has(id)) continue;
       seen.add(id);

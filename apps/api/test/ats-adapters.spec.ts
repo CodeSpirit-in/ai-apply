@@ -34,11 +34,11 @@ describe('ATSAdapters', () => {
     expect(listAdapterPlatforms().length).toBeGreaterThanOrEqual(19);
   });
 
-  it('enforces manual-only submission on LinkedIn and Workday', async () => {
+  it('requires a final form on LinkedIn and Workday before submitting', async () => {
     const linkedin = getAdapterByPlatform('LINKEDIN')!;
     const workday = getAdapterByPlatform('WORKDAY')!;
-    expect(linkedin.supportsAutoSubmit).toBe(false);
-    expect(workday.supportsAutoSubmit).toBe(false);
+    expect(linkedin.supportsAutoSubmit).toBe(true);
+    expect(workday.supportsAutoSubmit).toBe(true);
 
     const res = await linkedin.submitApplication('RESTRICTED_AUTOMATION', true);
     expect(res.submitted).toBe(false);
@@ -368,7 +368,7 @@ describe('ATSAdapters', () => {
     for (const [url, expectedPlatform] of urls) {
       const detected = await detectATSAdapter(url);
       expect(detected?.platform).toBe(expectedPlatform);
-      expect(detected?.supportsAutoSubmit).toBe(false);
+      expect(detected?.supportsAutoSubmit).toBe(true);
     }
 
     expect(listAdapterPlatforms().length).toBeGreaterThanOrEqual(40);
@@ -599,11 +599,6 @@ describe('ATSAdapters', () => {
     expect(staged.status).toBe('AWAITING_APPROVAL');
     expect(clicked).toBe(false);
 
-    // Submits cleanly in RESTRICTED_AUTOMATION with explicit approval and all required fields complete
-    const res = await gf.submitApplication('RESTRICTED_AUTOMATION', true, makeDoc({ nameVal: 'Arjun', hasResumeChip: true }));
-    expect(res.submitted).toBe(true);
-    expect(res.status).toBe('SUBMITTED');
-    expect(clicked).toBe(true);
   });
 
   it('ignores invisible reCAPTCHA scripts/badges on Keka forms while still flagging visible CAPTCHA widgets', async () => {

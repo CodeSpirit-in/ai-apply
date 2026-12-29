@@ -2,16 +2,16 @@
 
 This review covers application answers, job ranking, cold email and LinkedIn. The examples use synthetic profiles. The writing review uses rendered templates and controlled model responses. No message was sent.
 
-**Local verification on 28 December 2026** passed 641 tests across 41 API suites. The validation and ATS adapter packages built successfully. The API and extension passed TypeScript checks, and the extension bundled successfully in an isolated output directory.
+**Local verification** passed 645 tests across 41 API suites. The validation and ATS adapter packages built successfully. The API and extension passed TypeScript checks. The extension bundle passed during the initial review.
 
 For accounts with several profiles, form answers, job suggestions and outreach exclude resumes linked to another profile. Unassigned resumes remain available to preserve existing uploads. A user with several candidates should verify which profile owns any unassigned file. The answer bank is still account-wide and personal preferences remain important to review.
 
 ## 1. Autofill and written answers
 
-1. Resolve saved fields first. Prefer exact labels, then equivalent names. Distinguish Computer Science, Computer Engineering and Computer Applications. Leave the field for review when a list offers only unsupported specializations.
+1. Resolve career fields from the selected resume first. Use saved profile facts to fill gaps and use the profile's contact information and explicit preferences when present. An unambiguous matching line in raw resume text can supply a short factual value. Leave dropdowns for review when the choices offer no supported equivalent.
 2. Pass the selected profile, resume, title, employer, posting, question and field limits to the writer. The extension also supplies context for a single unsaved job.
 3. Look up approved answers by the question, company and role. A prior motivation answer without a matching role cannot be reused verbatim. Keep distinct entries for different roles at one company.
-4. Validate the draft against candidate evidence and the question. A motivation answer needs a connection to the work when the posting provides one. An answer about a named technology must address it. Ask for one rewrite on failure, then leave unresolved fields for review.
+4. Draft open-ended questions such as short additional-comments fields with AI. Use relevant resume evidence first and fill gaps from saved profile facts. Validate the draft and try one rewrite. If the question still lacks a supported answer, leave the field empty and show the reason in the review screen.
 5. Check for repeated paragraphs across different questions. Avoid truncated sentences and unsupported yes/no answers.
 
 Tests cover reversed dropdown order, CSE versus Computer Applications, B.Tech versus B.E., 120- and 140-character fields, changed candidates, changed jobs, duplicate answers, invented citations and unrelated evidence.
@@ -22,7 +22,7 @@ Tests cover reversed dropdown order, CSE versus Computer Applications, B.Tech ve
 
 1. Retrieve recent listings plus titles and categories relevant to the candidate. Use the current designation when there is no explicit target and the designation is meaningful.
 2. Compare each requested role separately. Account for specialty conflicts before awarding a title match. Preserve the best fit across multiple targets.
-3. Combine role fit with skills, experience, location, employment preferences and the existing eligibility and ranking rules. Show the reason for a mismatch.
+3. Combine role fit with skills, experience, location and employment preferences. Apply score limits for issues such as a conflicting specialty even when the candidate likes the company. Show the reason for a mismatch.
 4. Run one related and one distracting listing for each of the 26 discovery categories. Require a role score of at least 70 for the related listing and below 60 for its distractor.
 
 The local comparison passed all 26 pairs. The following controlled example holds skills, experience, location, listing text and freshness constant. These are overall match scores out of 100.
@@ -38,7 +38,7 @@ The role component for Android Developer versus Backend Developer changed from 8
 
 1. Put the role and matching skills in the subject when available. Remove empty placeholders and mention attachments only when present.
 2. For recruiters, start with the role and one proof point. For hiring managers, give one or two relevant examples on separate lines. For founders and owners, start with the strongest relevant result. Use a project if the candidate has no relevant work history.
-3. End with one request. Check for unsupported claims and preserve the wording of user-supplied as-is templates.
+3. End with one request. Check for unsupported claims, including claims of a submitted application or a prior conversation. Preserve the wording of user-supplied as-is templates.
 4. Test the same profile against backend and analytics jobs. Verify that the example and subject change. Test missing data and the no-model fallback separately.
 
 ### Rendered founder email

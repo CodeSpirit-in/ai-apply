@@ -780,10 +780,30 @@ export function OutreachScreen({
             Back
           </button>
 
-          <div className="outreach-segments" role="tablist" aria-label="Outreach channel">
+          <div
+            className="outreach-segments"
+            role="tablist"
+            aria-label="Outreach channel"
+            onKeyDown={(e) => {
+              if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') return;
+              e.preventDefault();
+              const next: Channel =
+                e.key === 'Home'
+                  ? 'LINKEDIN'
+                  : e.key === 'End'
+                    ? 'EMAIL'
+                    : channel === 'LINKEDIN'
+                      ? 'EMAIL'
+                      : 'LINKEDIN';
+              switchChannel(next);
+              const tabs = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+              tabs[next === 'LINKEDIN' ? 0 : 1]?.focus();
+            }}
+          >
             <button
               type="button"
               role="tab"
+              tabIndex={channel === 'LINKEDIN' ? 0 : -1}
               aria-selected={channel === 'LINKEDIN'}
               className={`outreach-seg ${channel === 'LINKEDIN' ? 'active' : ''}`}
               onClick={() => switchChannel('LINKEDIN')}
@@ -794,6 +814,7 @@ export function OutreachScreen({
             <button
               type="button"
               role="tab"
+              tabIndex={channel === 'EMAIL' ? 0 : -1}
               aria-selected={channel === 'EMAIL'}
               className={`outreach-seg ${channel === 'EMAIL' ? 'active' : ''}`}
               onClick={() => switchChannel('EMAIL')}
@@ -812,8 +833,9 @@ export function OutreachScreen({
             <div style={{ flex: 'none', display: 'flex', flexDirection: 'column', gap: 9 }}>
               {channel === 'EMAIL' && (
                 <div className="field-group">
-                  <label style={{ color: 'var(--text)' }}>Recruiter email</label>
+                  <label htmlFor="outreach-to" style={{ color: 'var(--text)' }}>Recruiter email</label>
                   <input
+                    id="outreach-to"
                     className="input"
                     style={{ height: 38, padding: '7px 11px', background: 'var(--surface)' }}
                     type="email"
@@ -825,8 +847,9 @@ export function OutreachScreen({
               )}
               {channel === 'EMAIL' && (
                 <div className="field-group">
-                  <label style={{ color: 'var(--text)' }}>Recruiter name (optional)</label>
+                  <label htmlFor="outreach-name" style={{ color: 'var(--text)' }}>Recruiter name (optional)</label>
                   <input
+                    id="outreach-name"
                     className="input"
                     style={{ height: 38, padding: '7px 11px', background: 'var(--surface)' }}
                     value={manualName}
@@ -837,8 +860,9 @@ export function OutreachScreen({
                 </div>
               )}
               <div className="field-group">
-                <label style={{ color: 'var(--text)' }}>Company (optional)</label>
+                <label htmlFor="outreach-company" style={{ color: 'var(--text)' }}>Company (optional)</label>
                 <input
+                  id="outreach-company"
                   className="input"
                   style={{ height: 38, padding: '7px 11px', background: 'var(--surface)' }}
                   value={company}
@@ -876,6 +900,9 @@ export function OutreachScreen({
               <div className="outreach-role-combo" ref={roleWrapRef}>
                 <input
                   className="input"
+                  role="combobox"
+                  aria-label="Search or enter target role"
+                  aria-controls="outreach-role-listbox"
                   style={{ height: 36, padding: '6px 10px' }}
                   value={customRole}
                   onFocus={() => setRoleOpen(true)}
@@ -888,7 +915,7 @@ export function OutreachScreen({
                   aria-autocomplete="list"
                 />
                 {roleOpen && (
-                  <div className="outreach-role-dropdown" role="listbox" aria-label="Target role suggestions">
+                  <div id="outreach-role-listbox" className="outreach-role-dropdown" role="listbox" aria-label="Target role suggestions">
                     {filteredRoles.length > 0 ? (
                       filteredRoles.map((r) => {
                         const isSel = activeRole.toLowerCase() === r.toLowerCase();
@@ -953,7 +980,7 @@ export function OutreachScreen({
             {/* 2. Optional Job Description / Post Context (expands to fill remaining space) */}
             <div className="outreach-section grow">
               <div className="outreach-label-row">
-                <span className="outreach-label">Job post or description (optional)</span>
+                <label htmlFor="outreach-context" className="outreach-label">Job post or description (optional)</label>
                 <div className="row" style={{ gap: 6 }}>
                   {context.trim() && (
                     <button
@@ -987,6 +1014,7 @@ export function OutreachScreen({
                 </div>
               </div>
               <textarea
+                id="outreach-context"
                 className="textarea outreach-textarea-fill"
                 rows={4}
                 value={context}
@@ -1059,6 +1087,7 @@ export function OutreachScreen({
             {channel === 'LINKEDIN' && recruiter && !recruiter.detected && (
               <input
                 className="input"
+                aria-label="Recruiter name (optional)"
                 value={manualName}
                 onChange={(e) => setManualName(e.target.value)}
                 placeholder="Recruiter name (optional) — enter and click Regenerate"
@@ -1146,6 +1175,7 @@ export function OutreachScreen({
 
               <textarea
                 className="textarea outreach-textarea-fill"
+                aria-label={channel === 'LINKEDIN' ? 'LinkedIn message draft' : 'Email draft body'}
                 rows={7}
                 value={body}
                 onChange={(e) => {

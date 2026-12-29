@@ -1,0 +1,30 @@
+# Application form compatibility
+
+## Research and implementation
+
+| Website pattern | Documented behavior | JobSpirit implementation |
+| --- | --- | --- |
+| Employer-hosted Greenhouse, Lever and Ashby | Employers can configure custom questions, required attachments and additional surveys. [Greenhouse](https://support.greenhouse.io/hc/en-us/articles/360025222851-Add-a-custom-application-question-to-a-job-post), [Lever](https://help.lever.co/s/article/Configuring-your-Lever-Application-Form), [Ashby](https://developers.ashbyhq.com/docs/creating-a-custom-careers-page) | Locate the active application, map its current fields, and keep answers scoped to the current question. Known public hosted embeds can open directly. Additional survey steps can be filled when exposed as supported forms. |
+| Workday, Taleo and employer-specific wizards | Employer settings can change the application flow, including sign-in, resume, personal details and screening sections. [Workday](https://doc.workday.com/workday-education/en-us/course-manuals/recruiting-for-administrators/career-sites.html), [Taleo](https://docs.oracle.com/en/cloud/saas/taleo-enterprise/22c/otcug/c-careersectionoverview.html) | Follow visible application steps, wait for a changed screen, and inspect the next section even when that section also shows the submit button. |
+| LinkedIn | Easy Apply uses modal screens and a review step. External Apply opens the employer's application. [LinkedIn Help](https://www.linkedin.com/help/linkedin/answer/a512388/applying-for-jobs-on-linkedin) | Use the selected job's Easy Apply modal or recognized external application link. Re-detect the adapter after redirects. Submit through the Easy Apply modal when the applicant chooses Fill & Submit and the final control is available. |
+| Google Forms | Sections can branch, require uploads, and prevent advancement until validation errors are resolved. [Google Forms Help](https://support.google.com/docs/answer/15473134) | Detect visible sections, validate required card responses, click Next and continue to the final section. File requirements still depend on Google sign-in and the form owner's settings. |
+| Custom HTML and accessible widgets | Buttons and inputs may be associated with a form outside its markup. Labels and disabled states may use ARIA. [Form ownership](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Attributes/form), [Accessible names](https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Reference/Attributes/aria-labelledby), [Disabled controls](https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Reference/Attributes/aria-disabled) | Scope actions to the active application. Support native buttons and submit inputs used as Next, accessible custom buttons, native and ARIA radio groups, and explicitly associated actions. Leave hidden and disabled controls alone. |
+| Embedded applications and Web Components | Browser DOM access depends on origin and whether a shadow root is open. [Iframe access](https://developer.mozilla.org/en-US/docs/Web/API/HTMLIFrameElement/contentDocument), [Shadow root](https://developer.mozilla.org/en-US/docs/Web/API/Element/shadowRoot) | Detect and fill same-origin frames and open shadow roots. Open a recognized public cross-origin ATS form directly when a unique hosted URL is available. |
+
+## Conditions that pause the run
+
+| Condition | Behavior |
+| --- | --- |
+| Sign-in, one-time code or CAPTCHA | JobSpirit fills the visible application fields first when an open form shows a CAPTCHA. It leaves verification controls for the applicant and waits before pressing Next or Submit. If the website shows a challenge before opening the form, the applicant must clear it before the form is available. Use Tab and Enter on **Open verification tab**. JobSpirit announces the pause and continuation to screen readers. Keep the side panel open for an active side-panel run. Use the website’s audio or accessibility option when available. If the challenge is inaccessible, open **Verification help** for a draft you can copy and send to the hiring team with the job title. [reCAPTCHA accessibility](https://support.google.com/recaptcha/answer/6175971?hl=en) |
+| Missing profile facts, required answers, invalid format or disabled Next | Show the site or field error where available. Continue after the applicant corrects the answer. |
+| Attachment denied or still processing | Use the portal's upload action if the scripted upload is unavailable. Navigation may pause while the site validates the attachment. |
+| Closed posting, offline page or an employer returning a server error | Keep the page available and avoid recording a completed application. |
+| Closed shadow root, inaccessible third-party embed, assessment or unsupported widget | Manual interaction is needed. An employer may use a custom control without enough visible names or semantics for reliable automation. |
+| Loop, indistinguishable screens or delayed page transition | Stop with the current tab open. One run can process up to 20 sections. |
+| Final submission | Choose Fill & Submit for the current application or enable the existing automatic submission setting. JobSpirit validates required inputs, checks for a recognizable final control on the same page and records Applied after the employer confirms receipt. Unrecognized actions stay available for manual submission. |
+
+## Verification
+
+Local fixtures cover one-field sections, a repeated field ID with a different question, native validity, a form-owned Next control in an external footer, Google Forms, Workday, LinkedIn, hidden and disabled controls, accessible radio groups, open shadow roots, same-origin iframes and a confirmed Greenhouse receipt. Navigation tests cover loading, validation errors and response loss after a click. The documentation review used public sources. Automated verification used synthetic application pages.
+
+All 657 tests passed across 42 suites. The API and extension TypeScript checks and the isolated Chrome extension build also passed.

@@ -11,3 +11,4 @@ export * from './registry';
 export * from './dates';
 export * from './options';
 export * from './form-answers';
+export * from './resume-profile';

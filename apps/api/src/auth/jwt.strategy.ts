@@ -2,7 +2,7 @@ import { Injectable, Optional, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { CacheService } from '../common/cache.module';
-import { jwtAccessSecret } from '../common/security';
+import { jwtAccessSecret, jwtAccessTtlSeconds } from '../common/security';
 import { PrismaService } from '../prisma/prisma.module';
 
 export interface JwtPayload {
@@ -52,7 +52,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       if (this.cache) {
         void this.cache
           .getClient()
-          .set(`auth:revoked-at:${userId}`, String(nowSec), 'EX', 900)
+          .set(`auth:revoked-at:${userId}`, String(nowSec), 'EX', jwtAccessTtlSeconds())
           .catch(() => undefined);
       }
     }

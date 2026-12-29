@@ -36,6 +36,9 @@ export function detectATSAdapterSync(url: string, doc?: Document): ATSAdapter | 
   if (lower.includes('myworkdayjobs.com')) return getAdapterByPlatform('WORKDAY');
   if (lower.includes('linkedin.com/jobs')) return getAdapterByPlatform('LINKEDIN');
   if (lower.includes('docs.google.com/forms')) return getAdapterByPlatform('GOOGLE_FORMS');
+  if (doc?.querySelector('#grnhse_app, form#application_form[action*="greenhouse"], iframe[src*="greenhouse.io"], script[src*="greenhouse.io"], meta[content*="greenhouse" i]')) {
+    return getAdapterByPlatform('GREENHOUSE');
+  }
 
   for (const adapter of extendedAdapters) {
     // ConfiguredATSAdapter URL + DOM checks are synchronous internally

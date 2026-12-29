@@ -18,7 +18,7 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
-import { CHROME_WEB_STORE_URL, limitAdvice } from '@applypilot/config';
+import { ACCESSIBLE_APPLICATION_REQUEST, CHROME_WEB_STORE_URL, limitAdvice } from '@applypilot/config';
 import type {
   AutoApplyQueueItemDto,
   AutoApplyQueueStatus,
@@ -33,6 +33,7 @@ import { apiFetch } from '@/lib/api';
 import { safeHref } from '@/lib/safe-url';
 import {
   getExtensionBatchStatus,
+  openExtensionVerificationTab,
   pingExtension,
   startExtensionBatchApply,
   stopExtensionBatchApply,
@@ -547,6 +548,9 @@ export function AutoApplyPanel({ compact = false }: { compact?: boolean }) {
           </div>
         </div>
 
+        <div className="sr-only" role="status" aria-atomic="true">
+          {batchStatus?.verificationAnnouncement}
+        </div>
         {batchStatus?.running && (
           <div className="rounded-lg border border-primary/30 bg-primary/5 p-3 text-xs space-y-1.5">
             <div className="flex items-center justify-between font-medium">
@@ -561,7 +565,25 @@ export function AutoApplyPanel({ compact = false }: { compact?: boolean }) {
                 %
               </span>
             </div>
-            <p className="text-muted-foreground">{batchStatus.currentStep || 'Working in Chrome tab…'}</p>
+            <p className="text-muted-foreground" id={batchStatus.verificationPending ? 'batch-verification-instructions' : undefined}>
+              {batchStatus.currentStep || 'Working in Chrome tab…'}
+            </p>
+            {batchStatus.verificationPending && (
+              <>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  aria-describedby="batch-verification-instructions"
+                  onClick={() => void openExtensionVerificationTab().catch((err: unknown) =>
+                    setFeedback({ tone: 'red', text: err instanceof Error ? err.message : 'Could not open the application tab.' }),
+                  )}
+                >
+                  Open verification tab
+                </Button>
+                <VerificationHelp />
+              </>
+            )}
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
               <div
                 className="h-full bg-primary transition-all"
@@ -725,6 +747,32 @@ export function AutoApplyPanel({ compact = false }: { compact?: boolean }) {
         )}
       </Card>
     </div>
+  );
+}
+
+function VerificationHelp() {
+  const [copyStatus, setCopyStatus] = useState('');
+
+  return (
+    <details className="space-y-2 rounded-md border border-border p-2">
+      <summary className="cursor-pointer font-medium">Verification help</summary>
+      <p>Use the site’s audio option if offered. If the challenge is inaccessible, ask the hiring team for another way to apply. Include the job title when you send the request.</p>
+      <label className="block">
+        Accessibility request draft
+        <textarea className="mt-1 block w-full rounded-md border border-input bg-background p-2" rows={5} value={ACCESSIBLE_APPLICATION_REQUEST} readOnly />
+      </label>
+      <Button type="button" variant="outline" size="sm" onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(ACCESSIBLE_APPLICATION_REQUEST);
+          setCopyStatus('Request copied.');
+        } catch {
+          setCopyStatus('Could not copy automatically. Select and copy the text in the draft field.');
+        }
+      }}>
+        Copy request
+      </Button>
+      <p role="status" aria-atomic="true">{copyStatus}</p>
+    </details>
   );
 }
 

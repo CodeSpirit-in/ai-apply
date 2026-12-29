@@ -1,14 +1,14 @@
 import type {
   ATSPlatform,
-  AutomationMode,
   CandidateProfileDto,
   FieldFillDetail,
   FillResult,
   FormField,
   FormSchema,
+  FormStatusResult,
   JobDetails,
   ResumeDto,
-  SubmissionResult,
+  TriggerActionResult,
   ValidationResult,
 } from '@applypilot/shared-types';
 import {
@@ -17,18 +17,23 @@ import {
   closeDropdown,
   controlValue,
   fallbackFieldId,
+  getGenericFormStatus,
   inferSemanticKey,
   isAutofillFieldEnabled,
+  isManualVerificationControl,
+  isRendered,
   isUnseenTextControl,
   lengthLimit,
   openDropdownAndReadOptions,
   rememberElement,
   setNativeControlValue,
   simulateRealClick,
+  triggerGenericNextStep,
   waitFor,
   type ExtraUploadFiles,
 } from './base';
 import { validateOption } from './options';
+import { profileForApplication } from './resume-profile';
 
 const optionText = (n: Element): string =>
   (n.getAttribute('data-value') || n.getAttribute('data-answer-value') || n.getAttribute('aria-label') || n.textContent || '').trim();
@@ -44,7 +49,7 @@ const isOtherChoice = (text: string) => /^(__other_option__|other:?)$/i.test(tex
  *  - Parses `[role="listitem"]` question cards using `[role="heading"]` labels,
  *    text `<input>` / `<textarea>`, `[role="radio"]` groups, and `[role="checkbox"]` groups.
  * Automation Policy:
- *  - Fills verified profile/AI answers using native value setter + events; never auto-submits.
+ *  - Fills verified answers and submits from the final section after applicant approval.
  */
 export class GoogleFormsAdapter extends BaseATSAdapter {
   readonly platform: ATSPlatform = 'GOOGLE_FORMS';
@@ -53,6 +58,18 @@ export class GoogleFormsAdapter extends BaseATSAdapter {
 
   async detect(url: string, _doc?: Document): Promise<boolean> {
     return url.toLowerCase().includes('docs.google.com/forms');
+  }
+
+  override getFormStatus(doc?: Document): FormStatusResult {
+    const status = super.getFormStatus(doc);
+    if (status.error) return status;
+    return getGenericFormStatus(doc, '[role="listitem"]');
+  }
+
+  override triggerNextStep(doc?: Document): TriggerActionResult {
+    const { hasCaptcha, requiresAuth } = this.detectCaptchaOrAuth(doc);
+    if (hasCaptcha || requiresAuth) return super.triggerNextStep(doc);
+    return triggerGenericNextStep(doc, '[role="listitem"]');
   }
 
   async extractJobDetails(url: string, doc?: Document): Promise<JobDetails> {
@@ -90,7 +107,7 @@ export class GoogleFormsAdapter extends BaseATSAdapter {
     }
 
     const { hasCaptcha, requiresAuth } = this.detectCaptchaOrAuth(doc);
-    const items = Array.from(doc.querySelectorAll('[role="listitem"]'));
+    const items = Array.from(doc.querySelectorAll('[role="listitem"]')).filter(isRendered);
     const fields: FormField[] = [];
     const customQuestions: FormField[] = [];
 
@@ -98,6 +115,7 @@ export class GoogleFormsAdapter extends BaseATSAdapter {
       const heading = item.querySelector('[role="heading"], .M7eMe')?.textContent?.trim();
       if (!heading) return;
       const cleanLabel = heading.replace(/\s*\*\s*$/, '').trim();
+      if (isManualVerificationControl(item, cleanLabel)) return;
       const required = heading.includes('*') || Boolean(item.querySelector('[aria-label*="Required" i]'));
       const fieldId = fallbackFieldId('gf', idx, cleanLabel);
 
@@ -124,7 +142,9 @@ export class GoogleFormsAdapter extends BaseATSAdapter {
         return;
       }
 
-      const textInput = Array.from(item.querySelectorAll('input:not([type="hidden"]), textarea')).find((el) => !isUnseenTextControl(el)) as
+      const textInput = Array.from(item.querySelectorAll('input:not([type="hidden"]), textarea')).find((el) =>
+        !isUnseenTextControl(el) && !isManualVerificationControl(el, cleanLabel),
+      ) as
         | HTMLInputElement
         | HTMLTextAreaElement
         | undefined;
@@ -219,6 +239,7 @@ export class GoogleFormsAdapter extends BaseATSAdapter {
     _onResolveOption?: (label: string, targetValue: string, options: string[]) => Promise<string | null>,
     extraFiles?: ExtraUploadFiles,
   ): Promise<FillResult> {
+    profile = profileForApplication(profile, resume?.parsedData);
     const schema = await this.detectForm(doc);
     const details: FieldFillDetail[] = [];
     const missingFields: string[] = [];
@@ -374,7 +395,7 @@ export class GoogleFormsAdapter extends BaseATSAdapter {
     }
 
     if (doc) {
-      const items = Array.from(doc.querySelectorAll('[role="listitem"]'));
+      const items = Array.from(doc.querySelectorAll('[role="listitem"]')).filter(isRendered);
       for (const field of schema.fields) {
         if (!field.required) continue;
         const card = items.find((item) => {
@@ -408,100 +429,10 @@ export class GoogleFormsAdapter extends BaseATSAdapter {
     }
 
     return {
-      valid: missingRequiredFields.length === 0 && !schema.hasCaptcha,
+      valid: missingRequiredFields.length === 0 && !schema.hasCaptcha && !schema.requiresAuth,
       missingRequiredFields,
       warnings,
     };
   }
 
-  override async submitApplication(
-    mode: AutomationMode,
-    explicitUserApproval: boolean,
-    doc?: Document,
-  ): Promise<SubmissionResult> {
-    const validation = await this.validateForm(doc);
-    if (!validation.valid) {
-      return {
-        submitted: false,
-        mode,
-        status: 'BLOCKED',
-        message: `Cannot submit Google Form: missing required fields (${validation.missingRequiredFields.join(', ')}) or verification gate present.`,
-      };
-    }
-
-    if (mode === 'AUTOFILL') {
-      return {
-        submitted: false,
-        mode,
-        status: 'MANUAL_REQUIRED',
-        message: 'Google Forms is configured for manual submission in Autofill mode.',
-      };
-    }
-
-    if (!explicitUserApproval) {
-      return {
-        submitted: false,
-        mode,
-        status: 'AWAITING_APPROVAL',
-        message: 'Explicit user approval is required before submitting this Google Form.',
-      };
-    }
-
-    if (mode === 'APPROVAL') {
-      return {
-        submitted: false,
-        mode,
-        status: 'AWAITING_APPROVAL',
-        message: 'Approval mode stages the Google Form for your final review click.',
-      };
-    }
-
-    if (doc) {
-      const submitBtn = Array.from(doc.querySelectorAll('div[role="button"], button, span[role="button"]')).find((el) => {
-        const label = (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim();
-        return /^submit$/i.test(label);
-      }) as HTMLElement | undefined;
-
-      if (submitBtn) {
-        simulateRealClick(submitBtn);
-        const confirmed = await waitFor(
-          doc,
-          () => {
-            const href = (doc.location?.href || '').toLowerCase();
-            const txt = (doc.body?.textContent || '').toLowerCase();
-            const stillHasSubmit = Array.from(doc.querySelectorAll('div[role="button"], button, span[role="button"]')).some(
-              (el) => /^submit$/i.test((el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim()),
-            );
-            return (
-              href.includes('formresponse') ||
-              /your response has been recorded|response submitted|thank you/i.test(txt) ||
-              !stillHasSubmit
-            );
-          },
-          2500,
-        );
-        if (confirmed) {
-          return {
-            submitted: true,
-            mode,
-            status: 'SUBMITTED',
-            message: 'Submitted Google Form automatically after all required fields verified.',
-          };
-        }
-        return {
-          submitted: false,
-          mode,
-          status: 'MANUAL_REQUIRED',
-          message: 'Clicked Submit on Google Form, but confirmation was not detected — please verify in the open tab.',
-        };
-      }
-    }
-
-    return {
-      submitted: false,
-      mode,
-      status: 'MANUAL_REQUIRED',
-      message: 'Google Forms Submit button not found on the current page (may be on a later step).',
-    };
-  }
 }

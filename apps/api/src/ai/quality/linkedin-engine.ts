@@ -10,7 +10,7 @@ import { mentionsResumeAttachment, safeProfileText, type OutreachInput, type Out
 import { type Fact, type FactBank, rankFacts, renderFacts, renderIdentity, tokenize } from './fact-bank';
 import { checkGrounding, removeInvented } from './grounding';
 import { autoClean, checkStyle, openerOf, styleGuide } from './humanizer';
-import { voiceForTone } from './outreach-context';
+import { firstContactIssues, voiceForTone } from './outreach-context';
 import { isLinkedInNote, linkedinFirstName, linkedinLimit, separateOutreachPoints } from './outreach-template';
 import { TASK_CONFIG, parseJsonLoose, runQualityLoop } from './pipeline';
 import { extractTechSkills, sameSkill } from './skills';
@@ -24,8 +24,6 @@ export interface LinkedInContext {
 const PLACEHOLDER = /\[[A-Za-z][A-Za-z ]{1,30}\]|\{\{|\}\}/;
 const ASK = /\?|\b(?:happy to|glad to|open to|would love to|can share|can send|could share|let me know|let's connect|like to connect)\b/i;
 const GREETING = /^(?:hi|hello|hey|dear)\b[^,.!?\n]{0,60}(?:,|(?=\n|$))([ \t\n]*)/i;
-const PRIOR_APPLICATION = /\bI(?:['’]ve| have)?\s+(?:(?:already|recently|just)\s+)?(?:applied|submitted (?:my|an|the) application)\b/i;
-const PRIOR_CONTACT = /\b(?:as we discussed|thanks for connecting|great (?:speaking|chatting) with you|following up on my (?:earlier|last|previous) message)\b/i;
 const DM_TARGET: Record<OutreachInput['intent'], number> = {
   COLD: 350,
   REFERRAL: 400,
@@ -199,8 +197,6 @@ export async function writeLinkedIn(input: OutreachInput, ctx: LinkedInContext):
   const cliche = (text: string) => checkStyle(text, { bannedPhrases, checkRhythm: false }).phrases.length > 0;
   const needsAsk = input.intent === 'COLD' || input.intent === 'REFERRAL' || input.intent === 'FOLLOW_UP';
   const intro = input.intent === 'COLD' || input.intent === 'REFERRAL';
-  const confirmedApplication = [input.senderNote, ...(input.conversation ?? []).filter((m) => m.from === 'me').map((m) => m.text)]
-    .some((text) => PRIOR_APPLICATION.test(text || '') || /\b(?:already applied|application (?:submitted|sent))\b/i.test(text || ''));
 
   const problems = (body: string): string[] => {
     const out: string[] = [];
@@ -209,8 +205,7 @@ export async function writeLinkedIn(input: OutreachInput, ctx: LinkedInContext):
     if (body.length > limit) out.push(`Too long: ${body.length} characters, the maximum is ${limit}.`);
     if (intro && /(?:^|\n)\s*[•*-]\s+/.test(body)) out.push('Use short paragraphs instead of résumé bullets.');
     if (intro && /https?:\/\/|\bwww\./i.test(body)) out.push('Leave links out of this first message.');
-    if (intro && PRIOR_APPLICATION.test(body) && !confirmedApplication) out.push('The candidate has not confirmed a submitted application. Say they are interested.');
-    if (intro && PRIOR_CONTACT.test(body) && !input.conversation?.length) out.push('Write this as first contact without implying a prior conversation or connection.');
+    if (intro) out.push(...firstContactIssues(body, input));
     if (mentionsResumeAttachment(body)) out.push('Offer to share the resume if useful. Leave out attachment claims.');
     for (const i of errorsIn(body)) out.push(`${i.message}.`);
     if (needsAsk) {

@@ -4,7 +4,7 @@ import { Throttle } from '@nestjs/throttler';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Prisma } from '@prisma/client';
 import { limitAdvice } from '@applypilot/config';
-import type { AutofillQuotaDto, CandidateProfileDto, FormField } from '@applypilot/shared-types';
+import type { AutofillQuotaDto, CandidateProfileDto, FormField, ParsedResumeData } from '@applypilot/shared-types';
 import { generateAnswerSchema } from '@applypilot/validation';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { type DecryptedAiKeys, extractDecryptedAiKeys, summarizeAiKeys } from '../common/ai-keys.util';
@@ -29,8 +29,8 @@ import {
 import { type CaptchaSolveInput, type CaptchaSolveResult, solveCaptchaWithGemini } from './captcha-solver';
 import { type AnswerContext, answerQuestion, classifyQuestion, isLongType, resolveField, validateOption } from './quality/answer-engine';
 import { findSimilar, normalizeQuestion } from './quality/answer-bank';
-import { isStudyField } from '@applypilot/ats-adapters';
-import { buildFactBank, rankFacts, renderFacts, renderIdentity } from './quality/fact-bank';
+import { isStudyField, profileForApplication } from '@applypilot/ats-adapters';
+import { buildFactBank, candidateSupportsValue, rankFacts, renderFacts, renderIdentity } from './quality/fact-bank';
 import { dropPrivateLines, digestContext } from './quality/outreach-context';
 import { parseJsonLoose } from './quality/pipeline';
 import { type FormFillContext, mapFormFields } from './quality/form-fill';
@@ -300,12 +300,13 @@ export class AIService {
       this.profilesService.getById(userId, profileId) as unknown as Promise<CandidateProfileDto>,
       this.pickWritingResume(userId, profileId, opts.resumeId, opts.jobId),
     ]);
+    const resumeData = (resume?.parsedData ?? null) as Partial<ParsedResumeData> | null;
     const bank = buildFactBank({
       profile,
-      resumeData: (resume?.parsedData ?? null) as never,
+      resumeData,
       resumeText: resume?.parsedText,
     });
-    return { provider, profile, bank, job: opts.job, resumeText: resume?.parsedText ?? null };
+    return { provider, profile, bank, job: opts.job, resumeData, resumeText: resume?.parsedText ?? null };
   }
 
   /** The user's approved answers, newest first; loaded once per request and matched in memory. */
@@ -465,19 +466,26 @@ export class AIService {
     const originals = new Map(input.fields.map((f) => [f.id, f]));
     const cleaned = new Map(fields.map((f) => [f.id, f]));
     const mappedValues: Record<string, string> = {};
+    const rejected: typeof filled.unanswered = [];
+    const applicationProfile = profileForApplication(ctx.profile, ctx.resumeData);
     for (const [id, value] of Object.entries(filled.mappedValues)) {
       // Give an option back exactly as the page wrote it, not the cleaned copy the model saw.
       const at = cleaned.get(id)?.options?.indexOf(value) ?? -1;
       const isAi = filled.details[id]?.source !== 'structured';
-      const safe = at >= 0 ? originals.get(id)?.options?.[at] : isAi ? guardAiOutput(value, { allowedUrls: profileUrls(ctx.profile), maxLen: 3000 }) : value;
+      const safe = at >= 0 ? originals.get(id)?.options?.[at] : isAi ? guardAiOutput(value, { allowedUrls: profileUrls(applicationProfile), maxLen: 3000 }) : value;
       if (safe) mappedValues[id] = safe;
+      else {
+        const field = originals.get(id);
+        if (field) rejected.push({ id, label: field.label, reason: 'Could not verify the generated value against your resume or profile.' });
+        delete filled.details[id];
+      }
     }
     const data = {
       mappedValues,
-      missingFields: filled.missingFields,
+      missingFields: [...new Set([...filled.missingFields, ...rejected.filter(({ id }) => originals.get(id)?.required).map(({ label }) => label)])],
       needsReview: filled.needsReview,
       fieldDetails: filled.details,
-      unanswered: filled.unanswered,
+      unanswered: [...filled.unanswered, ...rejected],
       pendingFieldIds: filled.pendingFieldIds,
     };
     if (!input.fastOnly) {
@@ -566,7 +574,8 @@ export class AIService {
     ]);
     const resumeText = resume?.parsedText ?? null;
     const resumeData = resume?.parsedData ?? null;
-    const known = profile ? resolveField({ label, fieldType: 'select', options: clean }, profile) : null;
+    const applicationProfile = profile ? profileForApplication(profile, resumeData as Partial<ParsedResumeData> | null) : undefined;
+    const known = applicationProfile ? resolveField({ label, fieldType: 'select', options: clean }, applicationProfile) : null;
     if (known?.answer) return { selectedOption: asOnPage(known.answer), provider: 'rules', model: 'rules' };
     // Consent, demographics and facts we do not have are the user's to answer, whatever a model would pick.
     if (
@@ -589,8 +598,11 @@ export class AIService {
       resumeText,
       resumeData,
     });
-    this.writeOptionCache(cacheKey, result.data.selectedOption ?? null);
-    return { selectedOption: asOnPage(result.data.selectedOption), provider: result.provider, model: result.model };
+    const picked = result.data.selectedOption;
+    const bank = buildFactBank({ profile, resumeData: resumeData as Partial<ParsedResumeData> | null, resumeText });
+    const verified = picked && candidateSupportsValue(bank, picked) ? picked : null;
+    this.writeOptionCache(cacheKey, verified);
+    return { selectedOption: asOnPage(verified), provider: result.provider, model: result.model };
   }
 
   /**
@@ -620,6 +632,7 @@ export class AIService {
     const resumeText = resume?.parsedText ?? null;
     const resumeData = resume?.parsedData ?? null;
     const resumeCacheId = input.resumeId ?? (resume as { id?: string } | null)?.id;
+    const applicationProfile = profile ? profileForApplication(profile, resumeData as Partial<ParsedResumeData> | null) : undefined;
 
     interface PendingOption {
       index: number;
@@ -647,7 +660,7 @@ export class AIService {
         continue;
       }
 
-      const known = profile ? resolveField({ label, fieldType: 'select', options: clean }, profile) : null;
+      const known = applicationProfile ? resolveField({ label, fieldType: 'select', options: clean }, applicationProfile) : null;
       if (known?.answer) {
         results[i] = asOnPage(known.answer);
         continue;
@@ -702,7 +715,8 @@ export class AIService {
         const selections = parsed?.selections ?? {};
         for (const p of pending) {
           const raw = selections[p.id];
-          const picked = typeof raw === 'string' ? (p.clean.find((o) => o.trim() === raw.trim()) ?? null) : null;
+          const exact = typeof raw === 'string' ? (p.clean.find((o) => o.trim() === raw.trim()) ?? null) : null;
+          const picked = exact && candidateSupportsValue(bank, exact) ? exact : null;
           this.writeOptionCache(p.cacheKey, picked);
           results[p.index] = picked ? (p.options[p.clean.indexOf(picked)] ?? null) : null;
         }

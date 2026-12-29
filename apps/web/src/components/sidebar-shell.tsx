@@ -6,7 +6,6 @@ import { usePathname, useRouter } from 'next/navigation';
 import {
   LayoutDashboard,
   Compass,
-  Rocket,
   PenLine,
   Flame,
   Building2,
@@ -14,13 +13,10 @@ import {
   Briefcase,
   FileText,
   UserCircle,
-  ShieldCheck,
-  Plug,
   Send,
   MailCheck,
   Settings,
   BarChart3,
-  Bell,
   Languages,
   CreditCard,
   Zap,
@@ -38,22 +34,18 @@ import { Button, cn } from './ui';
 const CANDIDATE_NAV_ITEMS = [
   { href: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { href: '/job-board', label: 'Job Board', icon: Flame },
-  { href: '/discover', label: 'Discover Jobs', icon: Compass },
-  { href: '/startup-boards', label: 'Startup & VC Boards', icon: Rocket },
+  { href: '/discover', label: 'Discover & VC Boards', icon: Compass },
   { href: '/recommended', label: 'Recommended Jobs', icon: Sparkles },
   { href: '/auto-apply', label: 'Auto-Apply Queue', icon: Zap },
   { href: '/applications', label: 'Applications', icon: Briefcase },
   { href: '/insights', label: 'Insights', icon: BarChart3 },
-  { href: '/alerts', label: 'Alerts & Rules', icon: Bell },
   { href: '/outreach', label: 'Recruiter Outreach', icon: Send },
   { href: '/email-finder', label: 'Email Validator & Finder', icon: MailCheck },
   { href: '/resumes', label: 'Resumes', icon: FileText },
   { href: '/cover-letters', label: 'Cover Letters', icon: PenLine },
   { href: '/profile', label: 'Candidate Profile', icon: UserCircle },
-  { href: '/automation', label: 'Automation Settings', icon: ShieldCheck },
-  { href: '/integrations', label: 'Integrations', icon: Plug },
   { href: '/pricing', label: 'Pricing & Plans', icon: CreditCard },
-  { href: '/settings', label: 'AI Keys & Settings', icon: Settings },
+  { href: '/settings', label: 'Settings', icon: Settings },
 ];
 
 const RECRUITER_NAV_ITEMS = [
@@ -90,7 +82,7 @@ export function SidebarShell({ children }: { children: React.ReactNode }) {
         <nav className="flex-1 space-y-1 p-3 overflow-y-auto">
           {(user?.role === 'RECRUITER' ? RECRUITER_NAV_ITEMS : CANDIDATE_NAV_ITEMS).map((item) => {
             const Icon = item.icon;
-            const active = pathname === item.href;
+            const active = pathname === item.href || (item.href === '/settings' && pathname.startsWith('/settings/'));
             return (
               <Link
                 key={item.href}

@@ -51,6 +51,7 @@ const OPEN_START =
 const TENTH = /\b(10th|xth|tenth|ssc|sslc|matric\w*|(?:class|std\.?|standard)\s*(?:x|10))\b/;
 const TWELFTH = /\b(12th|xiith|twelfth|hsc|puc|intermediate|(?:class|std\.?|standard)\s*(?:xii|12)|(?:senior|higher) secondary)\b/;
 const SCHOOL_LEVEL = new RegExp(`${TENTH.source}|${TWELFTH.source}|\\b(high school|diploma)\\b`);
+const WRITTEN_RESPONSE = /^(?:(?:any )?additional (?:info(?:rmation)?|details|comments|remarks)|other (?:information|comments)|personal statement|professional summary|summary of qualifications|research interests|career (?:goals?|objective)|(?:is there )?anything else\b|what sets you apart\b|what (?:value|can you bring)\b|how (?:can|could) you (?:contribute|help)\b)/i;
 
 /** "What is your CGPA?" and "Please enter your CGPA*" both ask for "cgpa". */
 export function plainLabel(label: string): string {
@@ -85,8 +86,9 @@ export function classifyQuestion(q: QuestionInput): QuestionType {
 
   if (type === 'file') return 'file';
   if (/\b(cover letter|covering letter|cover note|letter of (interest|motivation)|motivation letter)\b/.test(label)) return 'cover_letter';
-  if (CONSENT.test(label) && type !== 'textarea') return 'consent';
+  if (CONSENT.test(label) && (type !== 'textarea' || /^(?:i |do you |consent to |declaration\b)/i.test(label))) return 'consent';
   if (PROTECTED.test(label) && type !== 'textarea') return 'eeo';
+  if (PERSONAL_ID.test(label)) return 'identity';
   if (freeText && (OPEN_START.test(label) || /\b(about yourself|in your own words)\b/.test(label))) return longSubtype(label);
   if (isYesNoOptions(opts) || (opts.length >= 2 && opts.length <= 4 && opts.some((o) => YES_NO_OPTION.test(o)))) return 'yes_no';
   if (/\b(salary|ctc|compensation|pay expectation|package|stipend|notice period|start date|earliest|when can you (start|join)|how soon can you|availability|available to start|last working day|joining date)\b/.test(label)) return 'logistics';
@@ -107,7 +109,7 @@ export function classifyQuestion(q: QuestionInput): QuestionType {
   if (freeText || type === 'textarea') {
     const sub = longSubtype(label);
     if (sub !== 'open_ended') return sub;
-    if (type === 'textarea' || (q.maxLength ?? 0) > 200) return 'open_ended';
+    if (type === 'textarea' || WRITTEN_RESPONSE.test(plainLabel(label)) || (q.maxLength ?? 0) > 200) return 'open_ended';
     // A real sentence typed without a field type (the "ask AI" box) is a question, not a contact field.
     if (!type && /\?\s*$/.test(label) && label.split(' ').length >= 5) return 'open_ended';
   }
@@ -654,9 +656,9 @@ function resolveAny(q: QuestionInput, profile: CandidateProfileDto, opts: Resolv
   if (key && !isAutofillFieldEnabled(key, profile)) return { type, missing: 'turned off in Fields to autofill' };
 
   if (!rowKey) {
-    if (isLongType(type)) return { type, needsAi: true };
     if (PERSONAL_ID.test(label) && !/^(your )?(full |complete )?name\b/.test(label)) return { type, missing: q.label };
     if (isThirdPartyField(label)) return { type, missing: q.label };
+    if (isLongType(type)) return { type, needsAi: true };
     const s = resolveStructured(type, q, profile);
     if (s?.ambiguousStudy) return { type, missing: s.missing, ambiguousStudy: true };
     if (s) return s.answer ? { type, answer: s.answer, confidence: s.confidence ?? 'HIGH' } : { type, missing: s.missing ?? q.label };

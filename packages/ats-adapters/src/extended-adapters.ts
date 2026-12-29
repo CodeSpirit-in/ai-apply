@@ -1,10 +1,9 @@
 import type {
   ATSPlatform,
-  FormStatusResult,
   JobDetails,
   TriggerActionResult,
 } from '@applypilot/shared-types';
-import { BaseATSAdapter, findApplyOrRegisterButton, querySelectorAllDeep, simulateRealClick } from './base';
+import { BaseATSAdapter, clickApplicationAction, findApplyOrRegisterButton } from './base';
 
 interface ATSPlatformSpec {
   platform: ATSPlatform;
@@ -290,12 +289,12 @@ function extractJsonLdJob(doc?: Document): {
  * Taleo, Jobvite, Recruitee, Indeed, Wellfound, Naukri, and Internshala.
  *
  * Uses JSON-LD `JobPosting` metadata, semantic headings, and accessible form labels.
- * Enforces user-directed manual submission (`supportsAutoSubmit = false`).
+ * Uses guarded final submission after applicant approval.
  */
 export class ConfiguredATSAdapter extends BaseATSAdapter {
   readonly platform: ATSPlatform;
   readonly displayName: string;
-  readonly supportsAutoSubmit = false;
+  readonly supportsAutoSubmit = true;
 
   constructor(private readonly spec: ATSPlatformSpec) {
     super();
@@ -314,53 +313,16 @@ export class ConfiguredATSAdapter extends BaseATSAdapter {
     return false;
   }
 
-  override getFormStatus(doc?: Document): FormStatusResult {
-    if (!doc) return { ready: false, stepSignature: 'no-doc' };
-    const scope =
-      doc.querySelector('[role="dialog"], [aria-modal="true"], main form, form, main') ?? doc.body;
-    const controls = querySelectorAllDeep(
-      scope,
-      'input, textarea, select, [role="combobox"], button[aria-haspopup="listbox"]',
-    ).filter((el) => {
-      const t = (el.getAttribute('type') || '').toLowerCase();
-      if (['hidden', 'submit', 'button', 'reset', 'search'].includes(t)) return false;
-      if (el.closest('[role="search"], header, nav')) return false;
-      const hint = `${el.getAttribute('id') || ''} ${el.getAttribute('name') || ''} ${el.getAttribute('placeholder') || ''}`;
-      return !/\b(search|keyword)\b/i.test(hint);
-    });
-
-    const buttons = Array.from(scope?.querySelectorAll('button, input[type="submit"]') ?? []);
-    const nextBtn = buttons.find((b) => {
-      if (!isExtendedVisible(b)) return false;
-      const txt = (b.textContent || (b as HTMLInputElement).value || '').replace(/\s+/g, ' ').trim();
-      return /^(save\s*(?:&|and)\s*continue|next|continue|proceed|review)$/i.test(txt);
-    });
-    const submitBtn = buttons.find((b) => {
-      if (!isExtendedVisible(b)) return false;
-      const txt = (b.textContent || (b as HTMLInputElement).value || '').replace(/\s+/g, ' ').trim();
-      return /^submit(\s+application|\s+form)?$/i.test(txt);
-    });
-    const heading = scope?.querySelector('h1, h2, h3')?.textContent?.trim() || '';
-    const sig = controls
-      .map((c) => c.getAttribute('id') || c.getAttribute('name') || c.tagName)
-      .join('|');
-
-    return {
-      ready: controls.length > 0,
-      stepSignature: `${heading}::${sig}`,
-      atFinalReview: Boolean(submitBtn && !nextBtn),
-    };
-  }
-
   override triggerApply(doc?: Document): TriggerActionResult {
     if (!doc) return { triggered: false };
-    if (this.getFormStatus(doc).ready) return { triggered: true };
+    const status = this.getFormStatus(doc);
+    if (status.ready) return { triggered: true };
+    if (status.error) return { triggered: false, error: status.error };
 
     if (this.spec.applySelector) {
       const specBtn = doc.querySelector(this.spec.applySelector);
       if (specBtn && isExtendedVisible(specBtn)) {
-        specBtn.scrollIntoView({ block: 'center' });
-        simulateRealClick(specBtn);
+        clickApplicationAction(specBtn as HTMLElement);
         return { triggered: true };
       }
     }
@@ -380,31 +342,9 @@ export class ConfiguredATSAdapter extends BaseATSAdapter {
           ) || /^(easy apply|apply now|apply for|register now|register to apply)/i.test(aria)
         );
       }) ?? findApplyOrRegisterButton(doc);
-    if (!applyBtn) return { triggered: false };
+    if (!applyBtn) return super.triggerApply(doc);
 
-    applyBtn.scrollIntoView({ block: 'center' });
-    simulateRealClick(applyBtn);
-    return { triggered: true };
-  }
-
-  override triggerNextStep(doc?: Document): TriggerActionResult {
-    if (!doc) return { triggered: false };
-    const status = this.getFormStatus(doc);
-    if (!status.ready) return { triggered: false };
-    if (status.atFinalReview) return { triggered: false, atFinalReview: true };
-
-    const scope =
-      doc.querySelector('[role="dialog"], [aria-modal="true"], main form, form, main') ?? doc.body;
-    const nextBtn = Array.from(scope?.querySelectorAll('button') ?? []).find((b) => {
-      if (!isExtendedVisible(b) || b.closest('header, nav')) return false;
-      const txt = b.textContent?.replace(/\s+/g, ' ').trim() || '';
-      if (/\bsubmit\b/i.test(txt)) return false;
-      return /^(save\s*(?:&|and)\s*continue|next|continue|proceed|review)$/i.test(txt);
-    });
-    if (!nextBtn) return { triggered: false };
-
-    nextBtn.scrollIntoView({ block: 'center' });
-    simulateRealClick(nextBtn);
+    clickApplicationAction(applyBtn as HTMLElement);
     return { triggered: true };
   }
 

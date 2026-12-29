@@ -82,6 +82,23 @@ describe('recommendations()', () => {
     expect(JSON.stringify(call.where)).toContain('"notIn":["job-1"]');
   });
 
+  it('keeps a conflicting specialty capped even when the candidate likes its company', async () => {
+    const job = mkJob(1, {
+      title: 'Android Developer', companyName: 'Acme', location: 'Pune',
+      description: 'Required: React and Node.js development experience. '.repeat(8),
+    });
+    const { service, prisma } = setup([job]);
+    const profiles = (service as unknown as { profilesService: { list: jest.Mock } }).profilesService;
+    const [profile] = await profiles.list();
+    profiles.list.mockResolvedValue([{ ...profile, preferences: { targetRoles: ['Backend Developer'] } }]);
+    (prisma.jobFeedback.findMany as jest.Mock).mockResolvedValue([
+      { jobId: 'older-job', signal: 'RELEVANT', job: mkJob(2, { title: 'Backend Developer', companyName: 'Acme' }) },
+    ]);
+    const [result] = await service.recommendations('u1');
+    expect(result.match.matchScore).toBe(45);
+    expect(result.match.explanation).toContain('Weak match (45%)');
+  });
+
   it('collapses the same posting listed twice into one result', async () => {
     const a = mkJob(1, { title: 'Software Developer', companyName: 'Acme', location: 'Bangalore' });
     const b = mkJob(2, { title: 'Software  Developer', companyName: 'ACME', location: 'Bengaluru' });

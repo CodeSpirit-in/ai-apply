@@ -14,7 +14,10 @@ import {
   fallbackFieldId,
   inferSemanticKey,
   detectFormSection,
+  isManualVerificationControl,
   isUnseenTextControl,
+  isRendered,
+  isClickableSubmit,
   lengthLimit,
   openDropdownAndReadOptions,
   rememberElement,
@@ -88,7 +91,7 @@ function resolveWorkdayLabel(el: Element, doc: Document): string {
 export class WorkdayAdapter extends BaseATSAdapter {
   readonly platform: ATSPlatform = 'WORKDAY';
   readonly displayName = 'Workday';
-  readonly supportsAutoSubmit = false;
+  readonly supportsAutoSubmit = true;
 
   async detect(url: string, doc?: Document): Promise<boolean> {
     if (url.toLowerCase().includes('myworkdayjobs.com')) return true;
@@ -131,7 +134,7 @@ export class WorkdayAdapter extends BaseATSAdapter {
       flowRoot?.querySelectorAll('input, textarea, select, button[aria-haspopup="listbox"]') ?? [],
     ).filter((el) => {
       const t = (el.getAttribute('type') || '').toLowerCase();
-      if (['hidden', 'submit', 'button', 'reset', 'search'].includes(t)) return false;
+      if (['hidden', 'submit', 'button', 'reset', 'search'].includes(t) || !isRendered(t === 'file' ? el.parentElement ?? el : el)) return false;
       const autoId = el.getAttribute('data-automation-id') || '';
       return !/keywordSearch|locationSearch/i.test(autoId);
     });
@@ -149,9 +152,9 @@ export class WorkdayAdapter extends BaseATSAdapter {
       /\bsubmit\b/i.test(nextText) ||
       (/\breview\b/i.test(activeStep) && !/save and continue|next/i.test(nextText));
 
-    const errorEl = doc.querySelector(
+    const errorEl = Array.from(doc.querySelectorAll(
       '[data-automation-id="errorBanner"], [data-automation-id="fieldErrorMessage"], [data-automation-id="errorMessage"]',
-    );
+    )).find(isRendered);
 
     const fieldSig = controls
       .map((el) => el.getAttribute('data-automation-id') || el.getAttribute('id') || el.getAttribute('name') || el.tagName)
@@ -202,6 +205,7 @@ export class WorkdayAdapter extends BaseATSAdapter {
   override triggerNextStep(doc?: Document): TriggerActionResult {
     if (!doc) return { triggered: false };
     const status = this.getFormStatus(doc);
+    if (status.stepSignature === 'auth-required') return { triggered: false, error: status.error };
     if (status.atFinalReview) {
       return { triggered: false, atFinalReview: true };
     }
@@ -216,7 +220,10 @@ export class WorkdayAdapter extends BaseATSAdapter {
       null;
 
     if (!nextBtn || !isVisibleControl(nextBtn)) {
-      return { triggered: false };
+      return { triggered: false, error: 'Workday’s Next button is unavailable on this step.' };
+    }
+    if ((nextBtn as HTMLButtonElement).disabled || nextBtn.matches?.(':disabled') || nextBtn.getAttribute?.('aria-disabled') === 'true') {
+      return { triggered: false, error: status.error ?? 'Workday’s Next button is disabled. Check required fields or wait for the page to finish loading.' };
     }
 
     const txt = nextBtn.textContent?.replace(/\s+/g, ' ').trim() || '';
@@ -229,27 +236,34 @@ export class WorkdayAdapter extends BaseATSAdapter {
     return { triggered: true };
   }
 
+  protected override finalSubmitControl(doc: Document): HTMLElement | null {
+    const status = this.getFormStatus(doc);
+    const submit = doc.querySelector('[data-automation-id="bottom-navigation-next-button"]');
+    if (status.atFinalReview && !status.error && submit && isClickableSubmit(submit)) return submit;
+    return null;
+  }
+
   override async detectForm(doc?: Document, inspectOptions = false): Promise<FormSchema> {
     if (!doc) {
       return super.detectForm(doc, inspectOptions);
     }
 
     const status = this.getFormStatus(doc);
+    const { hasCaptcha, requiresAuth } = this.detectCaptchaOrAuth(doc);
     if (!status.ready) {
       return {
         platform: this.platform,
         fields: [],
         customQuestions: [],
-        hasCaptcha: false,
-        requiresAuth: status.stepSignature === 'auth-required',
+        hasCaptcha,
+        requiresAuth: requiresAuth || status.stepSignature === 'auth-required',
       };
     }
 
-    const { hasCaptcha, requiresAuth } = this.detectCaptchaOrAuth(doc);
     const root =
       doc.querySelector('[data-automation-id="applyFlowPage"], [data-automation-id="jobApplicationPage"], main') ??
       doc.body;
-    const screenText = (root?.textContent || '')
+    const screenText = hasCaptcha ? undefined : (root?.textContent || '')
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 4500);
@@ -273,9 +287,12 @@ export class WorkdayAdapter extends BaseATSAdapter {
       if (/keywordSearch|locationSearch/i.test(autoId) || el.closest('[role="search"], header, nav')) continue;
 
       if (isUnseenTextControl(el)) continue;
+      let label = resolveWorkdayLabel(el, doc);
+      if (isManualVerificationControl(el, label)) continue;
 
       if (inputType === 'radio') {
         const group = extractRadioGroupInfo(el as HTMLInputElement, doc, root);
+        if (isManualVerificationControl(el, group.label)) continue;
         const radioKey = `radio:${group.groupKey}`;
         if (seen.has(radioKey)) continue;
         seen.add(radioKey);
@@ -302,7 +319,6 @@ export class WorkdayAdapter extends BaseATSAdapter {
         continue;
       }
 
-      let label = resolveWorkdayLabel(el, doc);
       const id = el.getAttribute('id') || autoId || el.getAttribute('name') || fallbackFieldId('wd', idx, label);
       if (seen.has(id)) continue;
       seen.add(id);

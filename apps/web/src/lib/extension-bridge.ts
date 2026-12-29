@@ -1,5 +1,6 @@
 import type { JobFilter } from '@applypilot/config';
-import { getStoredTokens } from './api';
+import type { AuthTokensResponse } from '@applypilot/shared-types';
+import { apiFetch, getStoredTokens } from './api';
 
 export interface ExtensionBatchItemProgress {
   itemId: string;
@@ -18,6 +19,8 @@ export interface ExtensionBatchStatus {
   currentItemId?: string | null;
   currentJobLabel?: string | null;
   currentStep?: string | null;
+  verificationPending?: boolean;
+  verificationAnnouncement?: string;
   startedAt?: string | null;
   finishedAt?: string | null;
   results: ExtensionBatchItemProgress[];
@@ -73,20 +76,49 @@ function sendToExtension<T>(action: string, payload?: unknown, timeoutMs = 2000)
   });
 }
 
-export async function pingExtension(): Promise<{ connected: boolean; version?: string }> {
+export async function pingExtension(
+  expectedUserId?: string,
+): Promise<{ connected: boolean; version?: string; matchesUser?: boolean }> {
   try {
-    const res = await sendToExtension<{ ok: boolean; version?: string }>('PING', undefined, 800);
-    return { connected: Boolean(res?.ok), version: res?.version };
+    const res = await sendToExtension<{ ok: boolean; version?: string; matchesUser?: boolean }>(
+      'PING',
+      expectedUserId ? { userId: expectedUserId } : undefined,
+      800,
+    );
+    return {
+      connected: Boolean(res?.ok),
+      version: res?.version,
+      matchesUser: typeof res?.matchesUser === 'boolean' ? res.matchesUser : undefined,
+    };
   } catch {
     return { connected: false };
   }
 }
 
-export async function syncTokensToExtension(): Promise<boolean> {
-  const { accessToken, refreshToken } = getStoredTokens();
-  if (!accessToken || !refreshToken) return false;
+/**
+ * Syncs an INDEPENDENT refresh-token session to the Chrome extension (via POST /auth/extension-session).
+ * Never shares the web app's own rotating refresh token with the extension, preventing cross-client reuse logout.
+ */
+export async function syncTokensToExtension(options?: { userId?: string; force?: boolean }): Promise<boolean> {
+  const { accessToken } = getStoredTokens();
+  if (!accessToken) return false;
+
+  const status = await pingExtension(options?.userId);
+  if (!status.connected) return false;
+  if (!options?.force && options?.userId && status.matchesUser === true) {
+    return true;
+  }
+
   try {
-    await sendToExtension('SYNC_AUTH_TOKENS', { accessToken, refreshToken }, 1200);
+    const extTokens = await apiFetch<AuthTokensResponse>('/auth/extension-session', {
+      method: 'POST',
+    });
+    if (!extTokens?.accessToken || !extTokens?.refreshToken) return false;
+    await sendToExtension(
+      'SYNC_AUTH_TOKENS',
+      { accessToken: extTokens.accessToken, refreshToken: extTokens.refreshToken },
+      1200,
+    );
     return true;
   } catch {
     return false;
@@ -112,6 +144,10 @@ export async function getExtensionBatchStatus(): Promise<ExtensionBatchStatus | 
   } catch {
     return null;
   }
+}
+
+export async function openExtensionVerificationTab(): Promise<void> {
+  await sendToExtension('OPEN_VERIFICATION_TAB');
 }
 
 export interface DiscoveryPlatformInfo {

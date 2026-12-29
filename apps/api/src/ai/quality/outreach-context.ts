@@ -119,3 +119,17 @@ export function voiceForTone(saved: WritingVoice | undefined, tone?: string): Wr
   if (tone === 'concise') return 'direct';
   return saved;
 }
+
+const SUBMITTED_APPLICATION = /\b(?:I(?:['’]ve| have)?\s+(?:(?:already|recently|just)\s+)?(?:applied|submitted (?:my|an|the) application|sent (?:in )?my application)|my application (?:is in|(?:was|has been) submitted))\b/i;
+const APPLICATION_STATUS_NOTE = /^(?:already applied|application (?:submitted|sent))[.!]?$/i;
+const EARLIER_CONTACT = /\b(?:as we discussed|thanks for connecting|great (?:speaking|chatting) with you|following up on my (?:earlier|last|previous) message)\b/i;
+
+export function firstContactIssues(draft: string, context: { senderNote?: string; conversation?: Array<{ from: string; text: string }> }): string[] {
+  const statements = [context.senderNote, ...(context.conversation ?? []).filter((message) => message.from === 'me').map((message) => message.text)];
+  const confirmedApplication = statements.some((text) => text && (SUBMITTED_APPLICATION.test(text) || APPLICATION_STATUS_NOTE.test(text.trim())) &&
+    !/\b(?:if|whether|example)\b|\b(?:not|never|haven['’]t|didn['’]t|don['’]t)\b/i.test(text));
+  const issues: string[] = [];
+  if (SUBMITTED_APPLICATION.test(draft) && !confirmedApplication) issues.push('The candidate has not confirmed a submitted application. Say they are interested.');
+  if (EARLIER_CONTACT.test(draft) && !context.conversation?.length) issues.push('Write this as first contact without implying a prior conversation or connection.');
+  return issues;
+}

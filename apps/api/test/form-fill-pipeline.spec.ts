@@ -1,10 +1,12 @@
 import type { FormField } from '@applypilot/shared-types';
+import { profileForApplication } from '@applypilot/ats-adapters';
 import { generateAnswerSchema } from '@applypilot/validation';
 import { MockAIProvider, OpenAICompatibleProvider } from '../src/ai/ai-provider';
 import { AIService } from '../src/ai/ai.module';
 import { answerQuestion, clearAnswerCache } from '../src/ai/quality/answer-engine';
 import { buildFactBank } from '../src/ai/quality/fact-bank';
 import { mapFormFields } from '../src/ai/quality/form-fill';
+import { explainMissingAnswers } from '../../extension/src/lib/form-mapping';
 import { experienced } from './form-coverage.spec';
 
 const JD = [
@@ -81,6 +83,96 @@ function service(provider: FakeProvider, over: Record<string, unknown> = {}) {
 
 describe('form filling with a model', () => {
   beforeEach(() => clearAnswerCache());
+
+  it('uses selected resume career facts before profile values and keeps explicitly saved preferences', async () => {
+    const provider = new FakeProvider(answerAll);
+    const resume = {
+      ...resumeData,
+      email: 'old@example.org',
+      currentDesignation: 'Platform Engineer',
+      experienceYears: 5,
+      skills: ['Terraform', 'PostgreSQL'],
+      educations: [{ institution: 'Example University', degree: 'B.Tech', fieldOfStudy: 'Computer Science' }],
+    };
+    const { svc } = service(provider, { resume: { findFirst: async () => ({ parsedData: resume }) } });
+    const r = await svc.fillForm('u1', {
+      profileId: 'p1', resumeId: 'r1', fastOnly: true,
+      fields: [
+        field('title', 'Current job title', 'text'),
+        field('total', 'Total years of experience', 'number'),
+        field('school', 'University', 'text', { semanticKey: 'educationSchool' }),
+        field('email', 'Email', 'email'),
+        field('notice', 'Notice period', 'text'),
+      ],
+    });
+    expect(r.mappedValues).toEqual({ title: 'Platform Engineer', total: '5', school: 'Example University', email: profile.email, notice: profile.noticePeriod });
+    expect(provider.prompts).toHaveLength(0);
+  });
+
+  it('fills gaps in a resume row only from the matching profile record', () => {
+    const saved = { ...profile, experiences: [
+      { company: 'Prior Co', designation: 'Analyst', startDate: '2019-01', endDate: '2020-01' },
+      { company: 'Current Co', designation: 'Engineer', startDate: '2023-01', description: 'Maintained order sync.' },
+    ] };
+    const merged = profileForApplication(saved, { experiences: [{ company: 'Current Co', designation: 'Engineer', description: 'Built the ledger.' }] });
+    expect(merged.experiences).toEqual([
+      { company: 'Current Co', designation: 'Engineer', startDate: '2023-01', description: 'Built the ledger.' },
+      saved.experiences[0],
+    ]);
+  });
+
+  it('recovers exact labelled short values from unstructured resume text with AI disabled', async () => {
+    const resumeText = 'Primary cloud platform: Google Cloud Platform\nCRM platform: Salesforce\nCRM platform: HubSpot';
+    const result = await mapFormFields([
+      field('cloud', 'Primary cloud platform', 'select', { options: ['AWS', 'Google Cloud Platform'] }),
+      field('crm', 'CRM platform', 'text'),
+    ], { provider: new MockAIProvider(), profile, resumeText, bank: buildFactBank({ profile, resumeText }) });
+    expect(result.mappedValues).toEqual({ cloud: 'Google Cloud Platform' });
+    expect(result.usedLlm).toBe(false);
+    expect(result.missingFields).toEqual(['CRM platform']);
+  });
+
+  it('shows the model failure reason for a missing field and preserves an answer the site already has', () => {
+    const result = explainMissingAnswers({
+      platform: 'GENERIC', totalFields: 2, filledCount: 1, warnings: [], missingFields: ['Additional comments'],
+      details: [
+        { fieldId: 'comments', label: 'Additional comments', value: '', status: 'MISSING_DATA' },
+        { fieldId: 'email', label: 'Email', value: 'arjun@example.com', status: 'FILLED' },
+      ],
+    }, [
+      { id: 'comments', label: 'Additional comments', reason: 'The resume and profile do not contain a relevant example.' },
+      { id: 'email', label: 'Email', reason: 'Missing email' },
+    ]);
+    expect(result.details[0].reason).toBe('The resume and profile do not contain a relevant example.');
+    expect(result.details[1]).toMatchObject({ status: 'FILLED', value: 'arjun@example.com' });
+  });
+
+  it('drafts a generic text question, recovers a short fact from resume text, and reports unsupported values', async () => {
+    const resumeText = 'Skills: Docker and PostgreSQL\nPrimary cloud platform: Google Cloud Platform';
+    const facts = { ...resumeData };
+    const provider = new FakeProvider((prompt) => {
+      if (prompt.startsWith('Fill each form field')) return { values: { cloud: 'Google Cloud Platform', unsupported: 'Salesforce' } };
+      if (prompt.startsWith('Answer each application question')) return {
+        answers: { comments: { answer: 'At Orbit I built ledger reconciliation with Node.js and PostgreSQL.' }, gap: { answer: null } },
+      };
+      if (prompt.includes('Question: "Additional comments"')) return { answer: 'At Orbit I built ledger reconciliation with Node.js and PostgreSQL.' };
+      return { answer: null };
+    });
+    const result = await mapFormFields([
+      field('comments', 'Additional comments', 'text', { maxLength: 120 }),
+      field('gap', 'Describe a machine learning project', 'textarea'),
+      field('cloud', 'Primary cloud platform', 'select', { options: ['AWS', 'Google Cloud Platform'] }),
+      field('unsupported', 'Primary CRM platform', 'select', { options: ['Salesforce', 'HubSpot'] }),
+    ], { provider, profile, job, resumeText, bank: buildFactBank({ profile, resumeData: facts, resumeText }) });
+    expect(result.mappedValues).toEqual({
+      comments: 'At Orbit I built ledger reconciliation with Node.js and PostgreSQL.',
+      cloud: 'Google Cloud Platform',
+    });
+    expect(result.details.comments).toMatchObject({ type: 'open_ended', source: 'llm' });
+    expect(result.missingFields).toEqual(expect.arrayContaining(['Describe a machine learning project', 'Primary CRM platform']));
+    expect(result.unanswered.map(({ id }) => id)).toEqual(expect.arrayContaining(['gap', 'unsupported']));
+    expect(provider.prompts.some((prompt) => prompt.includes('[resume]') && prompt.includes('Additional comments'))).toBe(true);
+  });
 
   it('sends facts from profile and resume, the job requirements, company and writing profile', async () => {
     const p = new FakeProvider(answerAll);
@@ -227,6 +319,16 @@ describe('form filling with a model', () => {
     expect(res.mappedValues).toEqual({ a: 'Yes' });
     expect(res.needsReview).toHaveLength(1);
     expect(res.unanswered.map((u) => u.id)).toEqual(['b', 'c']);
+  });
+
+  it('covers both technologies when a custom question asks for both', async () => {
+    const partial = 'At Orbit I used PostgreSQL for ledger reconciliation on 2 million rows a day.';
+    const complete = 'At Orbit I built ledger reconciliation in Node.js and PostgreSQL for 2 million rows a day.';
+    const provider = new FakeProvider((prompt) => ({ answer: prompt.includes('specific technology') ? complete : partial }));
+    const question = { label: 'Describe your experience with PostgreSQL and Node.js', fieldType: 'textarea', maxLength: 180 };
+    const result = await answerQuestion(question, { provider, bank, profile, job });
+    expect(result.answer).toBe(complete);
+    expect(provider.prompts).toHaveLength(2);
   });
 
   it('gives options back exactly as the page wrote them and accepts over-long labels', async () => {

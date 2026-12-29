@@ -10,6 +10,9 @@ export const API_PREFIX = '/api/v1';
 export const CHROME_WEB_STORE_URL =
   'https://chromewebstore.google.com/detail/jobspirit-%E2%80%94-ai-job-applic/npimoncppkcjgjkdbbjcffbmhoaldjog';
 
+export const ACCESSIBLE_APPLICATION_REQUEST =
+  'Hello,\n\nI ran into an accessibility barrier at the verification step of your job application form. Could you share an accessible application link or another way to submit my application?\n\nThank you.';
+
 export const QUEUE_NAMES = {
   RESUME_PARSE: 'resume-parse',
   JOB_INGESTION: 'job-ingestion',

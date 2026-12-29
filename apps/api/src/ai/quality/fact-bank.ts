@@ -36,6 +36,14 @@ export interface FactBank {
   identity: { name: string; location?: string; headline?: string };
 }
 
+/** A short factual value must occur in the candidate data or be an alias of a verified skill. */
+export function candidateSupportsValue(bank: FactBank, value: string): boolean {
+  const asWords = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}+#]+/gu, ' ').trim();
+  const phrase = asWords(value);
+  return Boolean(phrase && ` ${asWords(bank.corpus)} `.includes(` ${phrase} `)) ||
+    [...bank.skills].some((skill) => sameSkill(skill, value));
+}
+
 const STOP = new Set(
   'the a an and or of to in for with on at by from as is are was were be been this that these those it its you your our we they their will can using use used build built work worked working team teams role roles job company experience years year plus strong ability skills skill etc'.split(
     ' ',
@@ -157,7 +165,18 @@ export function buildFactBank(input: {
     addEntity(c.issuer);
     add(mk(idx, 'certification', c.name, [c.name, c.issuer].filter(Boolean).join(' - '), 0.5, 'profile'));
   }
-  const educations = [...(profile?.educations ?? []), ...(resumeData?.educations ?? [])];
+  for (const name of resumeData?.certifications ?? []) {
+    addEntity(name);
+    add(mk(idx, 'certification', name, name, 0.5, 'resume'));
+  }
+  for (const title of resumeData?.achievements ?? []) {
+    addEntity(title);
+    add(mk(idx, 'achievement', title, title, 0.8, 'resume'));
+  }
+  const educations = [
+    ...(resumeData?.educations ?? []).map((e) => ({ ...e, source: 'resume' as const })),
+    ...(profile?.educations ?? []).map((e) => ({ ...e, source: 'profile' as const })),
+  ];
   for (const ed of educations) {
     addEntity(ed.institution);
     addEntity(ed.degree);
@@ -168,7 +187,7 @@ export function buildFactBank(input: {
         ed.institution,
         [ed.degree, ed.fieldOfStudy, ed.institution, ed.grade].filter(Boolean).join(', '),
         0.4,
-        'profile',
+        ed.source,
       ),
     );
   }
@@ -236,6 +255,8 @@ export function bankHasSkill(bank: FactBank, skill: string): boolean {
 }
 
 export interface RankOptions {
+  /** Break close relevance ties in favor of facts from the selected resume. */
+  preferResume?: boolean;
   limit?: number;
   types?: FactType[];
   /** Cap per type so one long job does not crowd out projects. */
@@ -263,7 +284,8 @@ export function rankFacts(bank: FactBank, target: string, opts: RankOptions = {}
     overlap /= Math.sqrt(docs[i].size || 1);
     const skillHits = f.skills.filter((sk) => targetSkills.some((ts) => sameSkill(ts, sk))).length;
     const metric = f.numbers.length ? 0.4 : 0;
-    const score = overlap * 2 + skillHits * 1.5 + f.recency * 0.8 + metric;
+    const resumePreference = opts.preferResume && f.source === 'resume' ? 0.5 : 0;
+    const score = overlap * 2 + skillHits * 1.5 + f.recency * 0.8 + metric + resumePreference;
     return { f, score };
   });
   scored.sort((a, b) => b.score - a.score);
@@ -282,8 +304,8 @@ export function rankFacts(bank: FactBank, target: string, opts: RankOptions = {}
 }
 
 /** Compact prompt text; each line carries its id so a model can cite facts and a checker can verify. */
-export function renderFacts(facts: Fact[]): string {
-  return facts.map((f) => `[${f.id}] (${f.type}) ${f.title}: ${f.text}`).join('\n');
+export function renderFacts(facts: Fact[], includeSource = false): string {
+  return facts.map((f) => `[${f.id}] (${f.type}) ${f.title}: ${f.text}${includeSource ? ` [${f.source}]` : ''}`).join('\n');
 }
 
 /** Identity block that is safe to send for any task (no salary / notice / ids). */

@@ -21,6 +21,46 @@ export function jwtAccessSecret(): string {
   return secret || DEV_JWT_SECRET;
 }
 
+const DEFAULT_ACCESS_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days (1 month)
+const DEFAULT_REFRESH_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days (3 months)
+const MIN_TTL_SECONDS = 60;
+const MAX_TTL_SECONDS = 365 * 24 * 60 * 60;
+
+/**
+ * Parses duration strings like `15m`, `12h`, `30d`, `90d`, `2w`, `3mo`, or raw seconds.
+ * Clamps safely to [60s, 365d] so misconfigured env values never lock users out instantly or create infinite tokens.
+ */
+export function parseDurationToSeconds(raw: string | undefined, fallbackSeconds: number): number {
+  const trimmed = raw?.trim().toLowerCase();
+  if (!trimmed) return fallbackSeconds;
+  const match = trimmed.match(/^(\d+)\s*(s|m|h|d|w|mo)?$/);
+  if (!match) return fallbackSeconds;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return fallbackSeconds;
+  const unit = match[2] || 's';
+  const multiplier =
+    unit === 's'
+      ? 1
+      : unit === 'm'
+        ? 60
+        : unit === 'h'
+          ? 3600
+          : unit === 'd'
+            ? 86400
+            : unit === 'w'
+              ? 7 * 86400
+              : 30 * 86400; // mo
+  return Math.min(MAX_TTL_SECONDS, Math.max(MIN_TTL_SECONDS, Math.floor(value * multiplier)));
+}
+
+export function jwtAccessTtlSeconds(): number {
+  return parseDurationToSeconds(process.env.JWT_ACCESS_TTL, DEFAULT_ACCESS_TTL_SECONDS);
+}
+
+export function jwtRefreshTtlSeconds(): number {
+  return parseDurationToSeconds(process.env.JWT_REFRESH_TTL, DEFAULT_REFRESH_TTL_SECONDS);
+}
+
 /* --------------------------------------------------------------------- SSRF */
 
 const BLOCKED_HOSTNAMES = /^(localhost|.*\.localhost|.*\.local|.*\.internal|.*\.lan|metadata\.google\.internal)$/i;

@@ -34,6 +34,7 @@ import {
   type JobFeatures,
   type JobLevelColumns,
   type PreparedCandidate,
+  buildExplanation,
   buildResumeGaps,
   dedupeKey,
   jobFeatures,
@@ -394,7 +395,7 @@ export class MatchingService {
       if (hiddenKeys.has(key)) continue;
       const computed = scorePrepared(prepared, job, this.featuresFor(job), now);
       if (computed.excludedReason) continue;
-      const score = Math.max(0, Math.min(100, computed.matchScore + tasteAdjustment(history.taste, job)));
+      const score = Math.max(0, Math.min(computed.scoreCeiling, computed.matchScore + tasteAdjustment(history.taste, job)));
       const prev = best.get(key);
       if (!prev || score > prev.score) best.set(key, { job, score, computed });
     }
@@ -414,8 +415,7 @@ export class MatchingService {
           experienceCompatibility: computed.experienceCompatibility,
           locationCompatibility: computed.locationCompatibility,
           scoreBreakdown: computed.scoreBreakdown,
-          // The text quotes the score, so it has to follow the like / dislike adjustment.
-          explanation: score === computed.matchScore ? computed.explanation : computed.explanation.replace(`(${computed.matchScore}%)`, `(${score}%)`),
+          explanation: buildExplanation(score, computed.reasons, computed.excludedReason),
           reasons: computed.reasons,
           confidence: computed.confidence,
           resumeGaps: buildResumeGaps(computed.missingSkills),

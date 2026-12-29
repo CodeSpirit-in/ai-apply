@@ -8,7 +8,7 @@ import type { AIProvider } from '../ai-provider';
 import { type Fact, type FactBank, type FactType, bankHasSkill, rankFacts, tokenize } from './fact-bank';
 import { checkGrounding, removeInvented } from './grounding';
 import { autoClean, checkStyle, openerOf, styleCritique, styleGuide } from './humanizer';
-import { digestContext, voiceForTone } from './outreach-context';
+import { digestContext, firstContactIssues, voiceForTone } from './outreach-context';
 import { isLinkedInNote, linkedinLimit, roleSubject, separateOutreachPoints, toClause } from './outreach-template';
 import { TASK_CONFIG, parseJsonLoose, runQualityLoop, words } from './pipeline';
 import { extractSkills, extractTechSkills, sameSkill } from './skills';
@@ -699,15 +699,12 @@ function relevanceIssues(input: OutreachInput, draft: { subject: string; body: s
   const roleWords = tokenize(input.roleTitle ?? '');
   if (roleWords.length && !roleWords.some((t) => all.includes(t))) out.push(`name the role (${input.roleTitle})`);
   if (input.intent === 'COLD' || input.intent === 'REFERRAL' || input.intent === 'FOLLOW_UP') {
-    const body = draft.body.toLowerCase();
     const bodyTokens = new Set(tokenize(draft.body));
     const cites = rel.facts.some((f) => {
-      const place = f.type === 'experience' ? f.title.split(' at ').pop()! : f.title;
-      if (place.length > 2 && body.includes(place.toLowerCase())) return true;
       const t = [...new Set(tokenize(f.text))];
-      return t.length > 0 && t.filter((x) => bodyTokens.has(x)).length >= Math.min(4, t.length);
+      return f.title !== f.text && t.length > 1 && t.filter((x) => bodyTokens.has(x)).length >= Math.min(3, t.length);
     });
-    if (rel.facts.length && !cites) out.push('include one concrete achievement from FACTS');
+    if (rel.facts.some((fact) => fact.title !== fact.text && tokenize(fact.text).length > 1) && !cites) out.push('include one concrete achievement from FACTS');
   }
   if (input.intent !== 'THANK_YOU' && !ASK.test(draft.body)) out.push('end with one clear, low-pressure ask');
   return out;
@@ -804,6 +801,7 @@ export async function writeOutreach(input: OutreachInput, ctx: OutreachEngineCon
       else if (style.structure.length) draft.notes.push(styleCritique(style));
       if (!improving && input.channel === 'EMAIL') {
         const issues = relevanceIssues(input, draft, rel);
+        if (input.intent === 'COLD' || input.intent === 'REFERRAL') hard.push(...firstContactIssues([draft.subject, body].join('\n'), input));
         if (input.intent === 'COLD') {
           hard.push(...issues);
           if ((body.match(/\?/g) ?? []).length > 1) hard.push('Keep just one closing question.');

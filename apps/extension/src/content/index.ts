@@ -1,4 +1,4 @@
-import { detectATSAdapter, detectATSAdapterSync, getAdapterByPlatform } from '@applypilot/ats-adapters';
+import { applicationReceiptVisible, detectATSAdapter, detectATSAdapterSync, querySelectorAllDeep } from '@applypilot/ats-adapters';
 import { readOpenChat } from './linkedin-chat';
 import { composeLinkedInMessage, sendLinkedInMessage } from './linkedin-compose';
 import { extractOutreachContext } from './outreach-extract';
@@ -15,6 +15,7 @@ export type ContentRequest =
   | { type: 'PAGE_STATE'; platform?: ATSPlatform }
   | { type: 'TRIGGER_APPLY'; platform?: ATSPlatform }
   | { type: 'TRIGGER_NEXT_STEP'; platform?: ATSPlatform }
+  | { type: 'APPLICATION_RECEIPT' }
   | { type: 'INSPECT_PAGE'; inspectOptions?: boolean; prepare?: boolean }
   | { type: 'EXTRACT_OUTREACH_CONTEXT' }
   | { type: 'READ_LINKEDIN_CHAT'; readMessages: boolean }
@@ -36,6 +37,9 @@ export type ContentRequest =
       type: 'SUBMIT_PAGE';
       mode: AutomationMode;
       explicitUserApproval: boolean;
+      expectedStepSignature?: string;
+      expectedPlatform?: ATSPlatform;
+      expectedUrl?: string;
     };
 
 type MessageHandler = (
@@ -128,7 +132,7 @@ window.__applypilotMessageHandler = async (message, sendResponse) => {
         });
         return;
       }
-      if (message.prepare || message.inspectOptions) {
+      if (message.prepare) {
         await adapter.prepareForm?.(document);
       }
       const [jobDetails, formSchema] = await Promise.all([
@@ -211,6 +215,31 @@ window.__applypilotMessageHandler = async (message, sendResponse) => {
       return;
     }
 
+    if (message.type === 'TRIGGER_NEXT_STEP') {
+      const status = adapter.getFormStatus?.(document);
+      if (status?.atFinalReview) {
+        safeRespond({ triggered: false, atFinalReview: true });
+        return;
+      }
+      const schema = await adapter.detectForm(document);
+      if (schema.requiresAuth || schema.hasCaptcha) {
+        safeRespond({ triggered: false, error: schema.requiresAuth ? 'Sign in to the application site to continue.' : 'Complete page verification to continue.' });
+        return;
+      }
+      if (adapter.platform === 'GOOGLE_FORMS') {
+        const check = await adapter.validateForm(document);
+        if (!check.valid) {
+          safeRespond({ triggered: false, error: check.missingRequiredFields.length
+            ? 'Complete the required fields: ' + check.missingRequiredFields.join(', ')
+            : 'Check the current Google Forms section before continuing.' });
+          return;
+        }
+      }
+      rememberFields();
+      safeRespond(adapter.triggerNextStep?.(document) ?? { triggered: false });
+      return;
+    }
+
     if (message.type === 'ADVANCE_STEP') {
       const stepResult = (await adapter.advanceToNextStep?.(document)) ?? { advanced: false };
       safeRespond({ stepResult });
@@ -224,6 +253,18 @@ window.__applypilotMessageHandler = async (message, sendResponse) => {
     }
 
     if (message.type === 'SUBMIT_PAGE') {
+      const status = adapter.getFormStatus?.(document);
+      if ((message.expectedUrl && url !== message.expectedUrl) ||
+        (message.expectedPlatform && adapter.platform !== message.expectedPlatform) ||
+        (message.expectedStepSignature && status?.stepSignature !== message.expectedStepSignature)) {
+        safeRespond({ submission: {
+          submitted: false,
+          mode: message.mode,
+          status: 'BLOCKED',
+          message: 'The application changed after it was filled. Review the current page before submitting.',
+        } });
+        return;
+      }
       const submission = await adapter.submitApplication(
         message.mode,
         message.explicitUserApproval,
@@ -235,14 +276,6 @@ window.__applypilotMessageHandler = async (message, sendResponse) => {
     safeRespond({ error: err instanceof Error ? err.message : String(err) });
   }
 };
-
-function resolveSyncAdapter(url: string, explicitPlatform?: ATSPlatform) {
-  if (explicitPlatform) {
-    const found = getAdapterByPlatform(explicitPlatform);
-    if (found) return found;
-  }
-  return detectATSAdapterSync(url, document);
-}
 
 /**
  * How long the page has been still. The observer only runs while the extension is asking (it stops itself a few
@@ -282,7 +315,7 @@ const stillness = (() => {
 let fieldsBeforeNext: Element[] = [];
 const isOnScreen = (el: Element) => el.isConnected && el.getClientRects().length > 0;
 const rememberFields = () => {
-  fieldsBeforeNext = Array.from(document.querySelectorAll('input, textarea, select')).filter(isOnScreen);
+  fieldsBeforeNext = querySelectorAllDeep(document, 'input, textarea, select, [role="listitem"]').filter(isOnScreen);
 };
 
 function isPageBusy(): boolean {
@@ -302,33 +335,37 @@ if (!window.__applypilotContentLoaded) {
 
     // Synchronous instant actions — return false so Chrome never holds an IPC channel across clicks/navigations
     if (message.type === 'GET_FORM_STATUS') {
-      const adapter = resolveSyncAdapter(window.location.href, message.platform);
-      sendResponse(adapter?.getFormStatus?.(document) ?? { ready: false, stepSignature: 'none' });
+      const adapter = detectATSAdapterSync(window.location.href, document);
+      sendResponse({
+        ...(adapter?.getFormStatus?.(document) ?? { ready: false, stepSignature: 'none' }),
+        platform: adapter?.platform,
+        documentUrl: window.location.href,
+        verificationRequired: adapter?.hasVisibleVerification?.(document) ?? false,
+      });
       return false;
     }
     if (message.type === 'PAGE_STATE') {
-      const adapter = resolveSyncAdapter(window.location.href, message.platform);
+      const adapter = detectATSAdapterSync(window.location.href, document);
       sendResponse({
         status: adapter?.getFormStatus?.(document) ?? { ready: false, stepSignature: 'none' },
         quietMs: stillness(),
         loaded: document.readyState === 'complete',
         busy: isPageBusy(),
         sameFields: fieldsBeforeNext.length > 0 && fieldsBeforeNext.every(isOnScreen),
+        documentUrl: window.location.href,
+        verificationRequired: adapter?.hasVisibleVerification?.(document) ?? false,
       });
       return false;
     }
     if (message.type === 'TRIGGER_APPLY') {
-      const adapter = resolveSyncAdapter(window.location.href, message.platform);
+      const adapter = detectATSAdapterSync(window.location.href, document);
       sendResponse(adapter?.triggerApply?.(document) ?? { triggered: false });
       return false;
     }
-    if (message.type === 'TRIGGER_NEXT_STEP') {
-      rememberFields();
-      const adapter = resolveSyncAdapter(window.location.href, message.platform);
-      sendResponse(adapter?.triggerNextStep?.(document) ?? { triggered: false });
+    if (message.type === 'APPLICATION_RECEIPT') {
+      sendResponse({ confirmed: applicationReceiptVisible(document) });
       return false;
     }
-
     void window.__applypilotMessageHandler?.(message, sendResponse);
     return true;
   });

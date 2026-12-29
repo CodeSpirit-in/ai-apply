@@ -662,6 +662,7 @@ export function prepareCandidate(input: CandidateInput): PreparedCandidate {
 
 export interface ScoreResult {
   matchScore: number;
+  scoreCeiling: number;
   matchedSkills: string[];
   missingSkills: string[];
   experienceCompatibility: string;
@@ -704,19 +705,20 @@ export function scorePrepared(candidate: PreparedCandidate, job: Omit<ScorableJo
     employmentPreferenceScore * w.employmentPreference +
     sal.score * w.salary;
 
-  // Hard caps: a job missing most of its must-have skills, or in the wrong field, can never look like a great match.
-  if (skills.mustHaveTotal >= 3 && skills.mustHaveMatched / skills.mustHaveTotal < 0.4) total = Math.min(total, 55);
-  if (exp.score <= 30) total = Math.min(total, 60);
-  if (loc.foreign) total = Math.min(total, 55);
+  // Keep the same ceilings when company preferences and recommendation feedback are applied.
+  let scoreCeiling = 100;
+  if (skills.mustHaveTotal >= 3 && skills.mustHaveMatched / skills.mustHaveTotal < 0.4) scoreCeiling = 55;
+  if (exp.score <= 30) scoreCeiling = Math.min(scoreCeiling, 60);
+  if (loc.foreign) scoreCeiling = Math.min(scoreCeiling, 55);
   // Someone starting out cannot get a senior role, however well the keywords line up.
-  if (candidate.years !== null && candidate.years < 2 && features.level.careerLevel === 'SENIOR') total = Math.min(total, 40);
+  if (candidate.years !== null && candidate.years < 2 && features.level.careerLevel === 'SENIOR') scoreCeiling = 40;
 
   // Batch, CGPA and backlog rules are pass/fail for campus hiring.
   const academics = preferences?.academics;
   const failed = academics
     ? checkEligibility(features.eligibility, academics).checks.filter((c) => c.status === 'FAIL' && c.key !== 'branch')
     : [];
-  if (failed.length) total = Math.min(total, 40);
+  if (failed.length) scoreCeiling = 40;
 
   const wantedTypes = preferences?.search?.companyTypes ?? [];
   let companyNote: MatchReason | null = null;
@@ -730,8 +732,8 @@ export function scorePrepared(candidate: PreparedCandidate, job: Omit<ScorableJo
     }
   }
 
-  if (role.known && role.score < 30) total = Math.min(total, 45);
-  if (scam.risk === 'LOW') total = Math.min(total, 50);
+  if (role.known && role.score < 30) scoreCeiling = Math.min(scoreCeiling, 45);
+  if (scam.risk === 'LOW') scoreCeiling = Math.min(scoreCeiling, 50);
 
   const excludedReason =
     (scam.risk === 'HIGH' ? `Possible scam: ${scam.signals[0]}` : null) ??
@@ -744,7 +746,7 @@ export function scorePrepared(candidate: PreparedCandidate, job: Omit<ScorableJo
       isInternship,
     }) ?? (loc.hardMismatch ? 'Outside your preferred cities' : null);
 
-  const matchScore = excludedReason ? 0 : Math.max(0, Math.min(100, Math.round(total)));
+  const matchScore = excludedReason ? 0 : Math.max(0, Math.min(scoreCeiling, Math.round(total)));
 
   const thin = features.descriptionLength < 150;
   const confidence: MatchConfidence =
@@ -779,6 +781,7 @@ export function scorePrepared(candidate: PreparedCandidate, job: Omit<ScorableJo
 
   return {
     matchScore,
+    scoreCeiling,
     matchedSkills: skills.matched,
     missingSkills: skills.missing,
     experienceCompatibility: exp.note,
@@ -793,7 +796,7 @@ export function scorePrepared(candidate: PreparedCandidate, job: Omit<ScorableJo
   };
 }
 
-function buildExplanation(score: number, reasons: MatchReason[], excluded: string | null): string {
+export function buildExplanation(score: number, reasons: MatchReason[], excluded: string | null): string {
   if (excluded) return `Hidden from your picks: ${excluded}.`;
   const good = reasons.filter((r) => r.tone === 'good').slice(0, 2).map((r) => r.text);
   const bad = reasons.filter((r) => r.tone !== 'good').slice(0, 2).map((r) => r.text);

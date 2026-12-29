@@ -209,6 +209,7 @@ export class ATSService {
               status: 'APPLIED',
               submittedAt: new Date(),
               resumeId: input.resumeId ?? undefined,
+              sourcePlatform: input.platform,
               externalApplicationId: input.externalApplicationId ?? undefined,
             },
           })

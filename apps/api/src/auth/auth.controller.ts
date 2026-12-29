@@ -151,6 +151,14 @@ export class AuthController {
     return this.authService.refresh(body.refreshToken);
   }
 
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @Post('extension-session')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  extensionSession(@CurrentUser() user: AuthenticatedUser) {
+    return this.authService.issueExtensionSession(user.userId);
+  }
+
   @Post('logout')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()

@@ -2,13 +2,17 @@ import type { ATSPlatform } from '@applypilot/shared-types';
 
 /**
  * Condition waits shared by the popup and the service worker. Every wait checks first and sleeps second, so a page
- * that is already ready costs nothing, and every wait has a deadline so a slow page cannot hang the flow.
+ * that is already ready costs nothing. Page loads have deadlines, and applicant verification can be canceled.
  *
  * Polling runs on the extension side on purpose: Chrome throttles timers inside background tabs to about one per
  * second, and the auto-apply queue opens its tabs in the background.
  */
 
 export const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+export const MAX_APPLICATION_STEPS = 20;
+export const isApplicationClick = (message: unknown): boolean =>
+  typeof message === 'object' && message !== null && 'type' in message &&
+  ['TRIGGER_APPLY', 'TRIGGER_NEXT_STEP', 'SUBMIT_PAGE'].includes(String(message.type));
 
 export interface PollOptions {
   timeoutMs: number;
@@ -98,6 +102,8 @@ export interface PageState {
   busy: boolean;
   /** Every field that was visible when "Next" was last pressed is still visible. */
   sameFields: boolean;
+  documentUrl?: string;
+  verificationRequired?: boolean;
 }
 
 async function rawPageState(tabId: number, platform?: ATSPlatform): Promise<PageState | null> {
@@ -137,6 +143,47 @@ export function isSettled(s: PageState, quietMs = 200): boolean {
   return !s.busy && s.quietMs >= quietMs && (s.loaded || s.quietMs >= 1000);
 }
 
+export interface VerificationTab {
+  tabId: number;
+  documentUrl: string;
+}
+
+const sameApplicationPage = (initial: URL, current: URL) =>
+  current.origin === initial.origin && current.pathname === initial.pathname && current.search === initial.search;
+
+/** Brings the application the user was filling to the foreground for manual verification. */
+export async function focusVerificationTab(target: VerificationTab): Promise<void> {
+  const tab = await chrome.tabs.get(target.tabId).catch(() => null);
+  if (!tab?.url || !sameApplicationPage(new URL(target.documentUrl), new URL(tab.url))) {
+    throw new Error('The application tab has closed or moved. Open the application again to continue.');
+  }
+  await chrome.tabs.update(target.tabId, { active: true });
+  await chrome.windows.update(tab.windowId, { focused: true });
+}
+
+/** Watch the employer tab for the visible challenge to clear after the applicant completes it. */
+export async function waitForManualVerification(
+  tabId: number,
+  opts: { documentUrl: string; signal?: AbortSignal; shouldStop?: () => boolean; timeoutMs?: number; requireForm?: boolean },
+): Promise<boolean> {
+  const initial = new URL(opts.documentUrl);
+  const timeoutMs = opts.timeoutMs ?? (opts.signal || opts.shouldStop ? Infinity : 120000);
+  const result = await pollUntil(async () => {
+    if (opts.shouldStop?.()) return 'stopped';
+    const page = await readPageState(tabId).catch(() => 'closed' as const);
+    if (page === 'closed') return page;
+    const url = page?.documentUrl ?? (await chrome.tabs.get(tabId).catch(() => null))?.url;
+    if (!url) return null;
+    const current = new URL(url);
+    if (!sameApplicationPage(initial, current)) return 'changed';
+    if (opts.shouldStop?.()) return 'stopped';
+    opts.signal?.throwIfAborted();
+    if (page?.verificationRequired !== false) return null;
+    return (opts.requireForm === false || page.status.ready) && isSettled(page) ? 'cleared' : null;
+  }, { timeoutMs, intervalMs: 750, maxIntervalMs: 1800, signal: opts.signal });
+  return result === 'cleared';
+}
+
 export interface OpenFormResult {
   ready: boolean;
   authRequired?: boolean;
@@ -154,10 +201,11 @@ export async function openApplicationForm(
     /** Tab was just opened: let the page render before the first click, and keep looking for a late Apply button. */
     freshTab?: boolean;
     onStage?: (stage: 'opening' | 'choice') => void;
+    onVerification?: (documentUrl: string) => Promise<boolean>;
     signal?: AbortSignal;
   },
 ): Promise<OpenFormResult> {
-  const { platform, trigger, freshTab = false, onStage, signal } = opts;
+  const { platform, trigger, freshTab = false, onStage, onVerification, signal } = opts;
   const auth = (s: PageState): OpenFormResult | null =>
     s.status.stepSignature === 'auth-required' && s.status.error
       ? { ready: false, authRequired: true, triggered: false, error: s.status.error }
@@ -168,8 +216,14 @@ export async function openApplicationForm(
   let nextAttempt = 0;
   const first = await pollUntil<OpenFormResult | null>(
     async () => {
-      const s = await readPageState(tabId, platform);
+      let s = await readPageState(tabId, platform);
       if (!s) return null;
+      // An open form can be filled before the applicant verifies. Opening a form still waits.
+      if (s.verificationRequired && !s.status.ready) {
+        const cleared = s.documentUrl && await onVerification?.(s.documentUrl);
+        s = cleared ? await readPageState(tabId, platform) : null;
+        if (!s || s.verificationRequired) return { ready: false, triggered: false, error: 'Complete the CAPTCHA in the open application tab and retry.' };
+      }
       const authResult = auth(s);
       if (authResult) return authResult;
       const settled = isSettled(s);
@@ -195,8 +249,13 @@ export async function openApplicationForm(
   let choiceClicked = false;
   const opened = await pollUntil<OpenFormResult | null>(
     async () => {
-      const s = await readPageState(tabId, platform);
+      let s = await readPageState(tabId, platform);
       if (!s) return null;
+      if (s.verificationRequired && !s.status.ready) {
+        const cleared = s.documentUrl && await onVerification?.(s.documentUrl);
+        s = cleared ? await readPageState(tabId, platform) : null;
+        if (!s || s.verificationRequired) return { ready: false, triggered: true, error: 'Complete the CAPTCHA in the open application tab and retry.' };
+      }
       const authResult = auth(s);
       if (authResult) return authResult;
       if (s.status.ready && isSettled(s)) return { ready: true, triggered: true };
@@ -215,35 +274,65 @@ export async function openApplicationForm(
 /** After "Next" was pressed: waits until the next step has rendered, the review step is reached, or an error shows. */
 export async function waitForNextStep(
   tabId: number,
-  opts: { platform?: ATSPlatform; previousSignature?: string; signal?: AbortSignal },
-): Promise<{ advanced: boolean; atFinalReview: boolean; error?: string }> {
+  opts: { platform?: ATSPlatform; previousSignature?: string; signal?: AbortSignal; onVerification?: (documentUrl: string) => Promise<boolean> },
+): Promise<{ advanced: boolean; atFinalReview: boolean; retryStep?: boolean; error?: string }> {
   const start = Date.now();
   let changedAt = 0;
+  let signature: string | undefined;
+  const hasChangedStep = (s: PageState) =>
+    (s.status.ready || s.status.atFinalReview) && s.status.stepSignature !== opts.previousSignature;
   const result = await pollUntil(
     async () => {
-      const s = await readPageState(tabId, opts.platform);
+      let s = await readPageState(tabId, opts.platform);
       if (!s) return null;
-      if (s.status.atFinalReview) return { advanced: true, atFinalReview: true };
-      const changed = s.status.ready && s.status.stepSignature !== opts.previousSignature;
-      if (!changed) {
+      // Let the caller fill a new section even if it already shows verification.
+      if (s.verificationRequired && !hasChangedStep(s)) {
+        const cleared = s.documentUrl && await opts.onVerification?.(s.documentUrl);
+        if (!cleared) return { advanced: false, atFinalReview: false, error: 'Complete the CAPTCHA in the application tab to continue.' };
+        s = await readPageState(tabId, opts.platform);
+        if (s?.status.ready && s.status.stepSignature === opts.previousSignature && !s.verificationRequired && isSettled(s)) {
+          return { advanced: false, atFinalReview: false, retryStep: true };
+        }
+        if (!s) return null;
+      }
+      if (!hasChangedStep(s)) {
         changedAt = 0;
+        signature = undefined;
         // An error left over from before the click is cleared by the page within a moment; only a lasting one counts.
         if (s.status.error && Date.now() - start >= 400) {
           return { advanced: false, atFinalReview: false, error: s.status.error };
         }
         return null;
       }
-      changedAt ||= Date.now();
+      if (!changedAt || signature !== s.status.stepSignature) {
+        signature = s.status.stepSignature;
+        changedAt = Date.now();
+      }
       const waited = Date.now() - changedAt;
       // A "Saving…" label changes the signature before the step does. Sites that reuse the same inputs for the next
       // step look the same, so this only holds things up for a few seconds.
       if (s.sameFields && waited < 3000) return null;
       // Pages that never go quiet (tickers, animations) still move on.
-      return isSettled(s, 250) || waited >= 1500 ? { advanced: true, atFinalReview: false } : null;
+      return !s.busy && (isSettled(s, 250) || waited >= 1500) ? { advanced: true, atFinalReview: Boolean(s.status.atFinalReview) } : null;
     },
-    { timeoutMs: 6500, signal: opts.signal },
+    { timeoutMs: 12000, signal: opts.signal },
   );
-  return result ?? { advanced: false, atFinalReview: false };
+  return result ?? { advanced: false, atFinalReview: false, error: 'The next section did not finish loading. Check the open application and continue from the current page.' };
+}
+
+/** Read-only verification when the actual Submit click unloaded its original document. */
+export async function waitForApplicationReceipt(tabId: number): Promise<boolean> {
+  const receipt = await pollUntil(async () => {
+    const page = await readPageState(tabId).catch(() => null);
+    if (!page) return null;
+    const result = await withTimeout(
+      chrome.tabs.sendMessage(tabId, { type: 'APPLICATION_RECEIPT' }, { frameId: 0 }),
+      2000,
+      'Waiting for application receipt',
+    ).catch(() => null) as { confirmed?: boolean } | null;
+    return result?.confirmed ? true : null;
+  }, { timeoutMs: 7500, intervalMs: 250, maxIntervalMs: 650 });
+  return receipt === true;
 }
 
 /** Chrome stops an idle service worker after 30 s; a cheap API call now and then keeps a long run alive. */

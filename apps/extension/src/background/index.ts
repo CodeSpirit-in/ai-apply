@@ -11,9 +11,11 @@ import type {
   UserSettingsDto,
   UserSummary,
 } from '@applypilot/shared-types';
-import { extensionApi, extensionFetchRaw, getTokens, saveTokens, tokenUserId } from '../lib/api';
+import { API_BASE, extensionApi, extensionFetchRaw, getTokens, saveTokens, tokenUserId } from '../lib/api';
 import { withNativeDialogGuard } from '../lib/dialog-guard';
 import { tryUploadGoogleFormFiles } from '../lib/google-forms-upload';
+import { appendStepFill, canMapField, explainMissingAnswers, type FormMappingResult, type UnansweredField } from '../lib/form-mapping';
+import { applicationSubmitBlocker, submitPageRequest, type ApplicationStepStatus } from '../lib/application-submit';
 import {
   delay,
   injectContentScript,
@@ -22,6 +24,12 @@ import {
   readyWithin,
   waitForContentReady,
   waitForNextStep,
+  waitForApplicationReceipt,
+  waitForManualVerification,
+  focusVerificationTab,
+  type VerificationTab,
+  MAX_APPLICATION_STEPS,
+  isApplicationClick,
   waitForTabLoad,
   withTimeout,
 } from '../lib/wait';
@@ -57,6 +65,8 @@ interface BatchState {
   currentItemId: string | null;
   currentJobLabel: string | null;
   currentStep: string | null;
+  verificationPending?: boolean;
+  verificationAnnouncement?: string;
   startedAt: string | null;
   finishedAt: string | null;
   results: BatchItemResult[];
@@ -87,6 +97,7 @@ let batchState: BatchState = {
   results: [],
   lastError: null,
 };
+let batchVerificationTab: VerificationTab | null = null;
 
 function isSafeExternalJobUrl(raw?: string | null): boolean {
   if (!raw) return false;
@@ -201,9 +212,35 @@ async function tryPullWebSession(): Promise<{ synced: boolean }> {
       refreshToken = res?.refreshToken ?? null;
     }
 
-    if (isLikelyJwt(accessToken) && isLikelyRefreshToken(refreshToken)) {
-      await saveTokens(accessToken, refreshToken);
-      return { synced: true };
+    if (isLikelyJwt(accessToken)) {
+      // Request an independent refresh-token pair for the extension so we never rotate/revoke the web tab's token.
+      try {
+        const res = await withTimeout(
+          fetch(`${API_BASE}/auth/extension-session`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'X-ApplyPilot-Client': 'extension',
+            },
+          }),
+          5000,
+          'Session exchange timed out',
+        );
+        if (res.ok) {
+          const extTokens = (await res.json()) as { accessToken?: string; refreshToken?: string };
+          if (isLikelyJwt(extTokens.accessToken) && isLikelyRefreshToken(extTokens.refreshToken)) {
+            await saveTokens(extTokens.accessToken, extTokens.refreshToken);
+            return { synced: true };
+          }
+        }
+        // Only fall back to the web tab's token on an older API server that lacks /auth/extension-session.
+        if (res.status === 404 && isLikelyRefreshToken(refreshToken)) {
+          await saveTokens(accessToken, refreshToken);
+          return { synced: true };
+        }
+      } catch {
+        return { synced: false };
+      }
     }
   }
   return { synced: false };
@@ -214,7 +251,7 @@ async function currentBatchState(): Promise<BatchState> {
   if (batchState.startedAt) return batchState;
   const stored = await chrome.storage.local.get('applypilotBatchState').catch(() => null);
   const saved = stored?.applypilotBatchState as BatchState | undefined;
-  return saved ? { ...saved, running: false } : batchState;
+  return saved ? { ...saved, running: false, verificationPending: false, verificationAnnouncement: undefined } : batchState;
 }
 
 async function persistAndBroadcastBatch() {
@@ -307,6 +344,9 @@ async function sendToTab<T>(tabId: number, payload: unknown, timeoutMs = 45000):
     return await callOnce();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (isApplicationClick(payload) && /(?:message channel|message port) closed|extension context invalidated/i.test(msg)) {
+      return { navigated: true } as T;
+    }
     if (/receiving end does not exist|could not establish connection|message port closed/i.test(msg)) {
       await injectContentScript(tabId);
       return await callOnce();
@@ -453,14 +493,43 @@ async function processSingleQueueItem(
     const tabId = tab.id;
     await waitForContentReady(tabId);
 
+    const pauseForVerification = async (documentUrl?: string, requireForm = true): Promise<boolean> => {
+      if (!documentUrl) return false;
+      batchVerificationTab = { tabId, documentUrl };
+      batchState.verificationPending = true;
+      batchState.currentStep = 'Batch paused for verification. Use the site’s audio or accessibility option if available.';
+      batchState.verificationAnnouncement = 'Batch paused. Choose Open verification tab. For help with an inaccessible challenge, open Verification help.';
+      await persistAndBroadcastBatch();
+      let cleared = false;
+      try {
+        cleared = await waitForManualVerification(tabId, {
+          documentUrl,
+          requireForm,
+          shouldStop: () => batchState.stopRequested,
+        });
+        return cleared;
+      } finally {
+        batchVerificationTab = null;
+        batchState.verificationPending = false;
+        const message = cleared
+          ? 'Verification complete. Continuing your application.'
+          : 'Verification interrupted. Return to the original application to continue.';
+        batchState.verificationAnnouncement = batchState.stopRequested ? undefined : message;
+        batchState.currentStep = batchState.stopRequested ? 'Stopping batch…' : message;
+        await persistAndBroadcastBatch();
+      }
+    };
     const platform = (item.job?.atsPlatform as ATSPlatform | undefined) ?? undefined;
     const openState = await openApplicationForm(tabId, {
       platform,
       freshTab: true,
-      trigger: () =>
-        sendToTab<{ triggered: boolean; error?: string }>(tabId, { type: 'TRIGGER_APPLY', platform }).catch(() => null),
+      onVerification: (documentUrl) => pauseForVerification(documentUrl, false),
+      trigger: async () => {
+        const result = await sendToTab<{ triggered: boolean; navigated?: boolean; error?: string }>(tabId, { type: 'TRIGGER_APPLY', platform }).catch(() => null);
+        return result && { ...result, triggered: Boolean(result.triggered || result.navigated) };
+      },
     });
-    if (openState.authRequired) {
+    if (openState.authRequired || (!openState.ready && openState.error)) {
       const tabInfo = await chrome.tabs.get(tab.id).catch(() => null);
       await extensionApi(`/auto-apply/queue/${item.id}/result`, {
         method: 'PATCH',
@@ -480,18 +549,22 @@ async function processSingleQueueItem(
         jobTitle: item.job?.title ?? 'Job',
         companyName: item.job?.companyName ?? 'Company',
         status: 'NEEDS_USER',
-        message: 'Sign-in required — switch to open tab & retry',
+        message: openState.error || 'Sign-in required — switch to the open tab and retry.',
       });
       return;
     }
 
     let combinedFill: FillResult | null = null;
-    const rollingAnswers: Record<string, string> = {};
     let latestSupportsAutoSubmit = false;
     let captchaHit = false;
-
-    for (let step = 1; step <= 8; step++) {
+    let finalStep: ApplicationStepStatus | undefined;
+    let paused: string | undefined;
+    const visited = new Set<string>();
+    const verificationRetries = new Set<string>();
+    for (let step = 1; step <= MAX_APPLICATION_STEPS; step++) {
       if (batchState.stopRequested) break;
+      const alreadyFilled: FillResult | null = combinedFill;
+      const rollingAnswers: Record<string, string> = {};
 
       batchState.currentStep = `Step ${step}: inspecting form fields & options…`;
       await persistAndBroadcastBatch();
@@ -499,7 +572,7 @@ async function processSingleQueueItem(
       const inspectRes = await sendToTab<InspectResponse>(tab.id, {
         type: 'INSPECT_PAGE',
         inspectOptions: true,
-        prepare: step === 1,
+        prepare: false,
       }).catch(() => null);
 
       latestSupportsAutoSubmit = Boolean(inspectRes?.supportsAutoSubmit);
@@ -509,25 +582,22 @@ async function processSingleQueueItem(
         captchaHit = true;
       }
 
-      if (!schema || schema.fields.length === 0) {
-        if (step === 1) {
-          break;
+      if (!schema || schema.requiresAuth) {
+        paused = schema?.requiresAuth ? 'Sign in to the application site and retry.' : 'Could not read the current application step.';
+        break;
+      }
+      if (!schema.fields.length && captchaHit) {
+        const gate = await sendToTab<ApplicationStepStatus>(tabId, { type: 'GET_FORM_STATUS' }).catch(() => null);
+        if (await pauseForVerification(gate?.documentUrl)) {
+          captchaHit = false;
+          step--;
+          continue;
         }
         break;
       }
 
-      const targetFields = schema.fields.filter(
-        (f) =>
-          f.type !== 'file' &&
-          f.label &&
-          f.label.trim().length >= 2 &&
-          !/captcha/i.test(`${f.label} ${f.name || ''} ${f.id || ''}`) &&
-          (!f.semanticKey ||
-            (f.options && f.options.length > 0) ||
-            /^(preferredLocations|location|city|state|highestDegree|educationDegree|educationFieldOfStudy|educationSchool|graduationDate|currentCompany|currentDesignation|skills|experienceYears|headline|defaultSource)$/.test(
-              f.semanticKey,
-            )),
-      );
+      const targetFields = schema.fields.filter(canMapField);
+      const missingAnswers: UnansweredField[] = [];
 
       if (targetFields.length > 0) {
         batchState.currentStep = `Step ${step}: filling saved details, AI answering ${targetFields.length} fields…`;
@@ -543,7 +613,7 @@ async function processSingleQueueItem(
             sendToTab(tabId, {
               type: 'AUTOFILL_PAGE',
               profile: prepared.profile,
-              resume: resInit,
+              resume: resInit ?? prepared.resume,
               coverLetter: clInit,
               answers: {},
               savedOnly: true,
@@ -551,7 +621,7 @@ async function processSingleQueueItem(
           );
         })().catch(() => undefined);
         try {
-          const aiRes = await extensionApi<{ mappedValues: Record<string, string> }>('/ai/fill-form', {
+          const aiRes = await extensionApi<FormMappingResult>('/ai/fill-form', {
             method: 'POST',
             body: JSON.stringify({
               profileId: prepared.profile.id,
@@ -561,10 +631,11 @@ async function processSingleQueueItem(
               screenText: schema.screenText,
               jobTitle: inspectRes?.jobDetails?.title || item.job?.title,
               companyName: inspectRes?.jobDetails?.companyName || item.job?.companyName,
-              jobDescription: inspectRes?.jobDetails?.description || item.job?.description,
+              jobDescription: schema.hasCaptcha ? undefined : inspectRes?.jobDetails?.description || item.job?.description,
             }),
           });
           Object.assign(rollingAnswers, aiRes.mappedValues ?? {});
+          missingAnswers.push(...(aiRes.unanswered ?? []));
         } catch {
           // Proceed with profile/rules-based autofill even if AI mapping throttles
         }
@@ -588,8 +659,9 @@ async function processSingleQueueItem(
         dialogs: [],
       }));
 
-      if (fillResp?.error && step === 1) {
-        throw new Error(fillResp.error);
+      if (fillResp?.error) {
+        paused = fillResp.error;
+        break;
       }
 
       if (fillResp?.fillResult) {
@@ -605,7 +677,6 @@ async function processSingleQueueItem(
         }
         // If uploading the resume or clicking OK on its popup revealed new fields, run one follow-up AI + fill pass.
         if (
-          stepFill.totalFields > schema.fields.length &&
           stepFill.details.some((d) => d.status === 'MISSING_DATA')
         ) {
           const followInspect = await sendToTab<InspectResponse>(tab.id, {
@@ -613,17 +684,15 @@ async function processSingleQueueItem(
             inspectOptions: true,
             prepare: false,
           }).catch(() => null);
-          const knownIds = new Set(schema.fields.map((f) => f.id));
+          const knownFields = new Map(schema.fields.map((f) => [f.id, f]));
           const newTargetFields = (followInspect?.formSchema?.fields ?? []).filter(
             (f) =>
-              !knownIds.has(f.id) &&
-              f.type !== 'file' &&
-              f.label &&
-              f.label.trim().length >= 2 &&
-              !/captcha/i.test(`${f.label} ${f.name || ''} ${f.id || ''}`),
+              (knownFields.get(f.id)?.label !== f.label || knownFields.get(f.id)?.type !== f.type) &&
+              canMapField(f),
           );
           if (newTargetFields.length > 0) {
-            const followAi = await extensionApi<{ mappedValues: Record<string, string> }>('/ai/fill-form', {
+            for (const field of newTargetFields) delete rollingAnswers[field.id];
+            const followAi = await extensionApi<FormMappingResult>('/ai/fill-form', {
               method: 'POST',
               body: JSON.stringify({
                 profileId: prepared.profile.id,
@@ -633,9 +702,10 @@ async function processSingleQueueItem(
                 screenText: followInspect?.formSchema?.screenText,
                 jobTitle: followInspect?.jobDetails?.title || item.job?.title,
                 companyName: followInspect?.jobDetails?.companyName || item.job?.companyName,
-                jobDescription: followInspect?.jobDetails?.description || item.job?.description,
+                jobDescription: followInspect?.formSchema?.hasCaptcha ? undefined : followInspect?.jobDetails?.description || item.job?.description,
               }),
             }).catch(() => null);
+            missingAnswers.push(...(followAi?.unanswered ?? []));
             if (followAi?.mappedValues && Object.keys(followAi.mappedValues).length > 0) {
               Object.assign(rollingAnswers, followAi.mappedValues);
               const { result: followFillRes } = await withNativeDialogGuard(tab.id, () =>
@@ -670,60 +740,78 @@ async function processSingleQueueItem(
             },
           });
         }
-        if (!combinedFill) {
-          combinedFill = {
-            ...stepFill,
-            details: [...stepFill.details],
-            missingFields: [...stepFill.missingFields],
-            warnings: [...stepFill.warnings],
-          };
-        } else {
-          combinedFill.filledCount += stepFill.filledCount;
-          combinedFill.totalFields += stepFill.totalFields;
-          combinedFill.details.push(...stepFill.details);
-          combinedFill.missingFields.push(...stepFill.missingFields);
-          combinedFill.warnings.push(...stepFill.warnings);
-        }
-      }
-
-      // Never advance or submit past a CAPTCHA; leave filled fields ready for manual verification.
-      if (captchaHit) {
-        break;
+        combinedFill = appendStepFill(combinedFill, explainMissingAnswers(stepFill, missingAnswers));
       }
 
       // Read after filling: an answer can reveal more fields, which must not look like a new step.
-      const beforeStatus = await sendToTab<{ stepSignature: string; atFinalReview?: boolean }>(tab.id, {
+      const beforeStatus = await sendToTab<ApplicationStepStatus>(tab.id, {
         type: 'GET_FORM_STATUS',
         platform: inspectRes?.platform ?? platform,
-      }).catch(() => ({ stepSignature: 'unknown' }));
-
-      const nextTrigger = await sendToTab<{ triggered: boolean; atFinalReview?: boolean }>(tab.id, {
-        type: 'TRIGGER_NEXT_STEP',
-        platform: inspectRes?.platform ?? platform,
-      }).catch(() => ({ triggered: false, atFinalReview: false }));
-
-      if (!nextTrigger?.triggered) {
-        if (nextTrigger?.atFinalReview && combinedFill) {
-          combinedFill.warnings.push('Reached Final Review in open tab — verify & click Submit.');
+      }).catch(() => null);
+      if (captchaHit || beforeStatus?.verificationRequired) {
+        captchaHit = true;
+        if (await pauseForVerification(beforeStatus?.documentUrl)) {
+          captchaHit = false;
+          combinedFill = alreadyFilled;
+          step--;
+          continue;
         }
         break;
       }
-
-      const { advanced, atFinalReview } = await waitForNextStep(tabId, {
-        platform: inspectRes?.platform ?? platform,
-        previousSignature: beforeStatus?.stepSignature,
-      });
-
-      if (atFinalReview) {
-        combinedFill?.warnings.push('Reached Final Review in open tab — verify & click Submit.');
+      if (!beforeStatus?.ready) {
+        paused = 'The application step is no longer visible in the open tab.';
         break;
       }
-      if (!advanced) break;
+      if (beforeStatus.atFinalReview) {
+        finalStep = beforeStatus;
+        combinedFill?.warnings.push('Reached the final application screen.');
+        break;
+      }
+      if (visited.has(beforeStatus.stepSignature) || step === MAX_APPLICATION_STEPS) {
+        paused = 'The application returned to a previous section or reached the step limit. Continue in the open tab.';
+        break;
+      }
+      visited.add(beforeStatus.stepSignature);
+
+      const nextTrigger = await sendToTab<{ triggered: boolean; navigated?: boolean; error?: string }>(tab.id, {
+        type: 'TRIGGER_NEXT_STEP',
+        platform: inspectRes?.platform ?? platform,
+      }).catch(() => null);
+
+      if (!nextTrigger?.triggered && !nextTrigger?.navigated) {
+        const gate = await sendToTab<ApplicationStepStatus>(tabId, { type: 'GET_FORM_STATUS' }).catch(() => null);
+        if (gate?.verificationRequired && await pauseForVerification(gate.documentUrl)) {
+          visited.delete(beforeStatus.stepSignature);
+          combinedFill = alreadyFilled;
+          step--;
+          continue;
+        }
+        paused = nextTrigger?.error ?? 'No supported Next or Continue button was found.';
+        break;
+      }
+
+      const { advanced, retryStep, error: stepError } = await waitForNextStep(tabId, {
+        platform: inspectRes?.platform ?? platform,
+        previousSignature: beforeStatus?.stepSignature,
+        onVerification: pauseForVerification,
+      });
+      if (retryStep && !verificationRetries.has(beforeStatus.stepSignature)) {
+        verificationRetries.add(beforeStatus.stepSignature);
+        visited.delete(beforeStatus.stepSignature);
+        combinedFill = alreadyFilled;
+        step--;
+        continue;
+      }
+
+      if (!advanced) {
+        paused = stepError ?? 'The next application step did not load.';
+        break;
+      }
     }
 
     const finalTabInfo = await chrome.tabs.get(tab.id).catch(() => null);
     const mergedWarnings = Array.from(
-      new Set([...(prepared.warnings ?? []), ...(combinedFill?.warnings ?? [])]),
+      new Set([...(prepared.warnings ?? []), ...(combinedFill?.warnings ?? []), ...(paused ? [paused] : [])]),
     );
     const uniqueMissing = Array.from(new Set(combinedFill?.missingFields ?? []));
     const filledCount = combinedFill?.filledCount ?? 0;
@@ -732,42 +820,31 @@ async function processSingleQueueItem(
     let finalStatus: 'FILLED' | 'NEEDS_USER' | 'APPLIED' | 'FAILED' = 'NEEDS_USER';
     let errorMsg: string | null = null;
 
-    const missingDataLabels = new Set(
-      (combinedFill?.details ?? [])
-        .filter((d) => d.status === 'MISSING_DATA')
-        .map((d) => d.label),
-    );
-    const hardMissing = uniqueMissing.filter((lbl) => missingDataLabels.has(lbl));
-    const hasBlockingUpload = Boolean(
-      combinedFill?.details.some((d) => {
-        if (d.status === 'FILLED') return false;
-        const reason = d.reason || '';
-        if (/resume already uploaded above|not a resume or cover letter field/i.test(reason)) return false;
-        const isUploadIssue = /drive picker|add file|attach manually|scripted upload|no resume|no cover letter/i.test(reason);
-        return isUploadIssue && (d.status === 'MISSING_DATA' || missingDataLabels.has(d.label) || uniqueMissing.includes(d.label));
-      }),
-    );
+    const blocker = applicationSubmitBlocker(combinedFill, true);
     if (captchaHit) {
       finalStatus = 'NEEDS_USER';
       errorMsg =
         filledCount > 0
-          ? `Filled ${filledCount}/${totalFields} fields & resume — solve CAPTCHA and click Submit manually in the open tab.`
+          ? `Filled ${filledCount} of ${totalFields} application fields. Complete verification in the open tab to continue.`
           : 'CAPTCHA detected — verify manually in the open tab.';
-    } else if (filledCount > 0) {
+    } else if (paused || batchState.stopRequested) {
+      errorMsg = paused ?? 'Application paused in the open tab.';
+    } else if (filledCount > 0 || finalStep) {
       if (
         automationMode === 'RESTRICTED_AUTOMATION' &&
+        finalStep &&
         latestSupportsAutoSubmit &&
-        hardMissing.length === 0 &&
-        !hasBlockingUpload
+        !blocker
       ) {
-        const sub = await sendToTab<{ submission?: { submitted?: boolean } }>(tab.id, {
-          type: 'SUBMIT_PAGE',
-          mode: automationMode,
-          explicitUserApproval: true,
-        }).catch(() => null);
-        finalStatus = sub?.submission?.submitted ? 'APPLIED' : 'FILLED';
+        const sub = await sendToTab<{ navigated?: boolean; submission?: { submitted?: boolean; message?: string } }>(
+          tab.id, submitPageRequest(finalStep, automationMode),
+        ).catch(() => null);
+        const confirmed = sub?.submission?.submitted || (sub?.navigated && await waitForApplicationReceipt(tabId));
+        finalStatus = confirmed ? 'APPLIED' : 'NEEDS_USER';
+        if (!confirmed) errorMsg = sub?.submission?.message ?? 'Submission was not confirmed. Check the employer’s page before retrying.';
       } else {
-        finalStatus = hardMissing.length > 0 || hasBlockingUpload ? 'NEEDS_USER' : 'FILLED';
+        finalStatus = blocker ? 'NEEDS_USER' : 'FILLED';
+        errorMsg = blocker ?? null;
       }
     } else {
       finalStatus = 'NEEDS_USER';
@@ -915,7 +992,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   quickMatches.clear();
   if (!token.oldValue) return;
   if (batchState.running) batchState.stopRequested = true;
-  else batchState = { ...batchState, startedAt: null, finishedAt: null, currentStep: null, currentJobLabel: null, results: [] };
+  else batchState = { ...batchState, startedAt: null, finishedAt: null, currentStep: null, currentJobLabel: null, verificationAnnouncement: undefined, results: [] };
   void getDiscoveryState().then(async ({ status }) => {
     if (status.running) await stopDiscovery();
     else await clearDiscovery();
@@ -963,8 +1040,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message?.type === 'BRIDGE_PING') {
     if (!isTrustedWebBridge && !isExtensionPage) return false;
-    sendResponse({ ok: true, version: chrome.runtime.getManifest().version });
-    return false;
+    const expectedUserId =
+      typeof message.payload?.userId === 'string' && message.payload.userId.length <= 128
+        ? message.payload.userId
+        : undefined;
+    getTokens()
+      .then(({ accessToken, refreshToken }) => {
+        const matchesUser = expectedUserId
+          ? Boolean(accessToken && refreshToken && tokenUserId(accessToken) === expectedUserId)
+          : undefined;
+        sendResponse({
+          ok: true,
+          version: chrome.runtime.getManifest().version,
+          ...(matchesUser !== undefined ? { matchesUser } : {}),
+        });
+      })
+      .catch(() => sendResponse({ ok: true, version: chrome.runtime.getManifest().version }));
+    return true;
   }
 
   if (message?.type === 'TRY_PULL_WEB_SESSION') {
@@ -994,6 +1086,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'BRIDGE_GET_BATCH_STATUS') {
     if (!isTrustedWebBridge && !isExtensionPage) return false;
     currentBatchState().then(sendResponse);
+    return true;
+  }
+
+  if (message?.type === 'BRIDGE_OPEN_VERIFICATION_TAB') {
+    if (!isTrustedWebBridge && !isExtensionPage) return false;
+    const target = batchVerificationTab;
+    if (!batchState.running || batchState.stopRequested || !target) {
+      sendResponse({ error: 'There is no application waiting for verification.' });
+      return false;
+    }
+    focusVerificationTab(target)
+      .then(() => sendResponse({ opened: true }))
+      .catch((err: unknown) => sendResponse({ error: err instanceof Error ? err.message : 'Could not open the application tab.' }));
     return true;
   }
 

@@ -649,6 +649,7 @@ export interface ATSAdapter {
   detect(url: string, doc?: Document): Promise<boolean>;
   prepareForm?(doc?: Document): Promise<boolean>;
   getFormStatus?(doc?: Document): FormStatusResult;
+  hasVisibleVerification?(doc?: Document): boolean;
   triggerApply?(doc?: Document): TriggerActionResult;
   triggerNextStep?(doc?: Document): TriggerActionResult;
   extractJobDetails(url: string, doc?: Document): Promise<JobDetails>;

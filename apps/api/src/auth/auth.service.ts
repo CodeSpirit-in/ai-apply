@@ -16,7 +16,7 @@ import { sanitizeSettingsForClient } from '../common/ai-keys.util';
 import { CacheService } from '../common/cache.module';
 import { MailerService, type MailDeliveryDriver } from '../mailer/mailer.module';
 import { PrismaService } from '../prisma/prisma.module';
-import { jwtAccessSecret } from '../common/security';
+import { jwtAccessSecret, jwtAccessTtlSeconds, jwtRefreshTtlSeconds } from '../common/security';
 import { QueueService } from '../queue/queue.module';
 import { LocalStorageService } from '../storage/storage.module';
 import {
@@ -74,13 +74,13 @@ export class AuthService {
       { sub: userId, email, role },
       {
         secret: jwtAccessSecret(),
-        expiresIn: process.env.JWT_ACCESS_TTL || '15m',
+        expiresIn: jwtAccessTtlSeconds(),
       },
     );
 
     const rawRefreshToken = randomBytes(48).toString('hex');
     const tokenHash = this.hashToken(rawRefreshToken);
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const expiresAt = new Date(Date.now() + jwtRefreshTtlSeconds() * 1000);
 
     await this.prisma.refreshToken.create({
       data: {
@@ -91,6 +91,27 @@ export class AuthService {
     });
 
     return { accessToken, refreshToken: rawRefreshToken };
+  }
+
+  /**
+   * Mints an independent refresh-token pair exclusively for the Chrome extension.
+   * Prevents the web app and extension from rotating (and revoking) the same token.
+   */
+  async issueExtensionSession(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: { settings: true },
+    });
+    if (!user || !user.isActive || (await this.purgeIfExpired(user))) {
+      throw new UnauthorizedException('User account is invalid or inactive');
+    }
+    const plan = await this.getActivePlanForUser(user.id);
+    const tokens = await this.issueTokens(user.id, user.email, user.role);
+    return {
+      ...tokens,
+      user: this.formatUserSummary(user, plan),
+      settings: sanitizeSettingsForClient(user.settings),
+    };
   }
 
   private async getActivePlanForUser(userId: string) {
