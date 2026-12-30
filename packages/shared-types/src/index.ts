@@ -610,6 +610,35 @@ export interface LinkedInComposeTabResult {
   reason?: string;
 }
 
+export interface RocketReachEmailEntry {
+  email: string;
+  type: 'work' | 'personal';
+}
+
+export type CareerContactRoleTag = 'CEO' | 'CTO' | 'HM' | 'HR' | 'REFERRAL' | 'WRONG';
+
+export interface CareerContactEvaluation {
+  isRightCompany: boolean;
+  tag: CareerContactRoleTag;
+  confidence: number;
+  reason: string;
+  usedAi: boolean;
+}
+
+export interface RocketReachEmailFetchResult {
+  ok: boolean;
+  name?: string;
+  title?: string;
+  company?: string;
+  email?: string;
+  allEmails?: RocketReachEmailEntry[];
+  linkedinUrl?: string;
+  profileUrl?: string;
+  emailFormat?: string;
+  authState?: 'OK' | 'NEEDS_LOGIN' | 'NEEDS_VERIFICATION' | 'LIMIT_REACHED';
+  message: string;
+}
+
 export interface ApplicationOutreachBrowserSelection {
   id: string;
   source: 'LinkedIn' | 'RocketReach';

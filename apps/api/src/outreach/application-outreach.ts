@@ -5,6 +5,8 @@ import type {
   ApplicationOutreachContact,
   ApplicationOutreachDiscovery,
   ApplicationOutreachPosting,
+  CareerContactEvaluation,
+  CareerContactRoleTag,
   CareerEmailEnrichmentResult,
   CareerEmailStatus,
   CareerOutreachClickStep,
@@ -43,6 +45,8 @@ const HIRING_TITLES = [
 const TECH_HR = /\b(?:technical|tech|it|engineering|software|product|data)\s+(?:hr|recruiter|recruiting|talent(?:\s+(?:acquisition|partner|lead))?)\b|\btalent\s+sourcer\b/i;
 const RECRUITER = /recruit|talent acquisition|talent lead|talent partner|head of talent|human resources|\bhr\b|\bhrbp\b|hr business partner|people operations|people partner|head of people|vp people|chro|chief people officer|hiring lead|staffing/i;
 const MANAGER = /hiring manager|engineering manager|product manager|analytics manager|data manager|head of|director|vp of|vice president|team lead|\bmanager\b/i;
+const CTO_ROLE = /\b(?:cto|chief technology officer|vp\s+(?:of\s+)?engineering|head\s+of\s+engineering)\b/i;
+const CEO_FOUNDER = /\b(?:ceo|chief executive officer|co[\s-]?founder|founder|founding|managing director|cpo|coo|chief product officer)\b/i;
 const EXECUTIVE = /\b(?:cto|ceo|cpo|coo|chief technology officer|chief executive officer|chief product officer|co[\s-]?founder|founder|founding|managing director)\b/i;
 
 const clean = (value: unknown, max = 160) => typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '';
@@ -295,37 +299,45 @@ export function shortlistApplicationContacts(company: string, role: string, peop
     const words = title.toLowerCase().match(/[a-z0-9+#]{3,}/g) ?? [];
     const overlap = words.filter((word) => roleTokens.has(word)).length;
     const isTechHr = TECH_HR.test(title);
-    const isCtoOrCeo = EXECUTIVE.test(title);
+    const isCto = CTO_ROLE.test(title);
+    const isCeoOrFounder = CEO_FOUNDER.test(title);
+    const isCtoOrCeo = isCto || isCeoOrFounder || EXECUTIVE.test(title);
     const isHr = isTechHr || RECRUITER.test(title);
     const isHiringManager = !isHr && !isCtoOrCeo && MANAGER.test(title) && (sameTeam || overlap > 0 || /\bhiring manager|head of|vp of|director\b/i.test(title));
     const match = sameTeam ? 50 : overlap * 12;
-    const hiringScore = isTechHr
-      ? 108
-      : isHr
-        ? 100
-        : isCtoOrCeo
-          ? (/\bcto\b|chief technology officer/i.test(title) && family?.group === 'Engineering & IT' ? 98 : 95)
-          : isHiringManager
-            ? 84
-            : 0;
-    const reason = isTechHr
-      ? 'Technical HR / Tech Recruiter'
-      : isHr
-        ? 'HR / Talent Acquisition'
-        : isCtoOrCeo
-          ? 'CEO / CTO / Founder'
-          : isHiringManager
-            ? 'Hiring Manager'
-            : sameTeam
-              ? 'Same role family'
-              : overlap > 0
-                ? 'Role match'
-                : undefined;
+    const hiringScore = isCeoOrFounder
+      ? 110
+      : isCto
+        ? 108
+        : isHiringManager
+          ? (sameTeam ? 102 : 95)
+          : isTechHr
+            ? 92
+            : isHr
+              ? 88
+              : 0;
+    const reason = isCeoOrFounder
+      ? 'CEO / Founder'
+      : isCto
+        ? 'CTO / Eng Lead'
+        : isHiringManager
+          ? 'Hiring Manager'
+          : isTechHr
+            ? 'Technical HR / Tech Recruiter'
+            : isHr
+              ? 'HR / Talent Acquisition'
+              : sameTeam
+                ? 'Same role family'
+                : overlap > 0
+                  ? 'Role match'
+                  : undefined;
     return {
       person,
       hiring: hiringScore,
       isTechHr,
       isHr,
+      isCeoOrFounder,
+      isCto,
       isCtoOrCeo,
       isHiringManager,
       referral: isHr || isCtoOrCeo ? 0 : match,
@@ -337,16 +349,16 @@ export function shortlistApplicationContacts(company: string, role: string, peop
     .filter((entry) => entry.hiring > 0)
     .sort((a, b) => Number(b.hasEmail) - Number(a.hasEmail) || b.hiring - a.hiring);
 
-  // Pick diverse hiring leadership slots: Technical HR + CEO/CTO/Founder + HR + Hiring Manager (up to 4).
+  // Guaranteed diverse leadership slots: CEO/Founder + CTO + Hiring Manager + Technical HR/HR (up to 4).
   const pickedHiring: typeof hiring = [];
   const takeFirst = (predicate: (entry: (typeof hiring)[number]) => boolean) => {
     const match = hiring.find((e) => !pickedHiring.includes(e) && predicate(e));
     if (match) pickedHiring.push(match);
   };
-  takeFirst((e) => e.isTechHr);
-  takeFirst((e) => e.isCtoOrCeo);
-  takeFirst((e) => e.isHr);
+  takeFirst((e) => e.isCeoOrFounder);
+  takeFirst((e) => e.isCto);
   takeFirst((e) => e.isHiringManager);
+  takeFirst((e) => e.isTechHr || e.isHr);
   while (pickedHiring.length < 4 && pickedHiring.length < hiring.length) {
     takeFirst(() => true);
   }
@@ -625,6 +637,107 @@ const validateEmailSchema = z.object({
   email: z.string().trim().min(3).max(254),
 });
 
+const evaluateContactSchema = z.object({
+  company: z.string().trim().min(1).max(160),
+  role: z.string().trim().max(160).default(''),
+  companyDomain: z.string().trim().max(200).optional(),
+  targetSlot: z.enum(['CEO', 'CTO', 'HM', 'HR', 'REFERRAL']).optional(),
+  candidateName: z.string().trim().max(120).optional(),
+  candidateTitle: z.string().trim().max(200).optional(),
+  candidateCompany: z.string().trim().max(160).optional(),
+  candidateEmail: z.string().trim().max(254).optional(),
+  candidateSnippet: z.string().trim().max(600).optional(),
+});
+
+export function evaluateContactDeterministic(input: z.infer<typeof evaluateContactSchema>): CareerContactEvaluation {
+  const targetFull = companyKey(input.company);
+  const targetCore = companyKey(
+    input.company.replace(/\s+(?:app|india|hq|labs?|tech|technologies|solutions?|software|systems?|digital|global|group|careers?)$/i, ''),
+  );
+  const candCo = companyKey(input.candidateCompany || '');
+  const cleanDomain = (input.companyDomain || '').toLowerCase().replace(/^https?:\/\//i, '').replace(/^www\./, '').split('/')[0];
+  const domainStem = cleanDomain ? cleanDomain.split('.')[0] : '';
+  const emailDomain = (input.candidateEmail || '').toLowerCase().split('@')[1] || '';
+
+  let isRightCompany = true;
+  let companyReason = 'Employer matches target company.';
+  if (cleanDomain && emailDomain && !FREE_PERSONAL_EMAIL_DOMAINS.has(emailDomain)) {
+    const cleanEmailRoot = emailDomain.replace(/^www\./, '');
+    if (cleanEmailRoot === cleanDomain || cleanEmailRoot.endsWith(`.${cleanDomain}`)) {
+      isRightCompany = true;
+      companyReason = `Email domain matches ${cleanDomain}.`;
+    } else if (domainStem.length >= 4 && !cleanEmailRoot.includes(domainStem)) {
+      isRightCompany = false;
+      companyReason = `Email domain (${cleanEmailRoot}) does not match ${cleanDomain}.`;
+    }
+  }
+  if (isRightCompany && candCo) {
+    const candCompact = candCo.replace(/\s+/g, '');
+    const coreCompact = targetCore.replace(/\s+/g, '');
+    const fullCompact = targetFull.replace(/\s+/g, '');
+    const matches =
+      (fullCompact && (candCompact.includes(fullCompact) || fullCompact.includes(candCompact))) ||
+      (coreCompact.length >= 3 && (candCompact.includes(coreCompact) || coreCompact.includes(candCompact))) ||
+      (domainStem.length >= 4 && (candCompact.includes(domainStem) || domainStem.includes(candCompact)));
+    if (!matches) {
+      isRightCompany = false;
+      companyReason = `Employer "${input.candidateCompany}" does not match ${input.company}.`;
+    }
+  }
+  if (isRightCompany && input.candidateSnippet && cleanDomain) {
+    const snip = input.candidateSnippet.toLowerCase();
+    const wantedTld = cleanDomain.includes('.') ? cleanDomain.slice(cleanDomain.lastIndexOf('.')) : '';
+    if (
+      wantedTld &&
+      /\.[a-z]{2}\b/.test(snip) &&
+      !snip.includes(cleanDomain) &&
+      /@[a-z0-9.-]+\.(?:fr|de|es|ru|cn|jp|br|it|pl)\b/i.test(snip) &&
+      !/\.(?:fr|de|es|ru|cn|jp|br|it|pl)$/i.test(wantedTld)
+    ) {
+      isRightCompany = false;
+      companyReason = `Snippet references a foreign domain instead of ${cleanDomain}.`;
+    }
+  }
+
+  if (!isRightCompany) {
+    return { isRightCompany: false, tag: 'WRONG', confidence: 88, reason: companyReason, usedAi: false };
+  }
+
+  const title = input.candidateTitle || '';
+  const tag: CareerContactRoleTag = CEO_FOUNDER.test(title)
+    ? 'CEO'
+    : CTO_ROLE.test(title)
+      ? 'CTO'
+      : TECH_HR.test(title) || RECRUITER.test(title)
+        ? 'HR'
+        : MANAGER.test(title)
+          ? 'HM'
+          : input.role && classifyJobRole(input.role)?.id && classifyJobRole(title)?.id === classifyJobRole(input.role)?.id
+            ? 'REFERRAL'
+            : input.candidateEmail || input.candidateName
+              ? 'REFERRAL'
+              : 'WRONG';
+  const label =
+    tag === 'CEO'
+      ? 'CEO / Founder'
+      : tag === 'CTO'
+        ? 'CTO / Eng Lead'
+        : tag === 'HR'
+          ? 'HR / Tech HR'
+          : tag === 'HM'
+            ? 'Hiring Manager'
+            : tag === 'REFERRAL'
+              ? 'Team / Referral'
+              : 'Unmatched role';
+  return {
+    isRightCompany: tag !== 'WRONG',
+    tag,
+    confidence: tag === 'WRONG' ? 40 : 80,
+    reason: `${label} at ${input.candidateCompany || input.company}.`,
+    usedAi: false,
+  };
+}
+
 @Controller('outreach/application')
 @UseGuards(JwtAuthGuard)
 @Throttle({ default: { limit: 18, ttl: 60000 } })
@@ -688,6 +801,68 @@ export class ApplicationOutreachController {
       throw new ServiceUnavailableException('Email discovery service is not available on this server.');
     }
     return enrichCareerEmails(this.emailTools, body);
+  }
+
+  @Post('evaluate-contact')
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
+  async evaluateContact(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body(new ZodValidationPipe(evaluateContactSchema)) body: z.infer<typeof evaluateContactSchema>,
+  ): Promise<CareerContactEvaluation> {
+    const base = evaluateContactDeterministic(body);
+    if (!this.aiService || !body.candidateTitle) return base;
+    try {
+      const provider = await this.aiService.getProviderForUser(user.userId);
+      if (!provider || !provider.isConfigured()) return base;
+      const aiRes = await provider.generateJson({
+        system: `You verify whether a RocketReach/LinkedIn contact actually works at the target company and classify their role tag strictly as one of: CEO, CTO, HM, HR, REFERRAL, or WRONG. ${AI_SECURITY_RULES}`,
+        prompt: [
+          'Return JSON: { "isRightCompany": boolean, "tag": "CEO"|"CTO"|"HM"|"HR"|"REFERRAL"|"WRONG", "confidence": 0-100, "reason": "short 1-line reason" }.',
+          'Rules:',
+          '- isRightCompany=false & tag="WRONG" if employer/domain belongs to a different or foreign lookalike company.',
+          '- Tag founders/CEO/co-founders/CPO/COO as "CEO".',
+          '- Tag CTO/VP Engineering/Head of Engineering as "CTO".',
+          '- Tag Technical Recruiter/HR/Talent Acquisition/Head of People as "HR".',
+          '- Tag Engineering/Product/Hiring Managers/Directors/Team Leads as "HM".',
+          '- Tag relevant peers in the same job family as "REFERRAL".',
+          wrapUntrusted('TARGET_COMPANY', body.company),
+          body.companyDomain ? wrapUntrusted('TARGET_DOMAIN', body.companyDomain) : '',
+          body.role ? wrapUntrusted('TARGET_ROLE', body.role) : '',
+          body.candidateName ? wrapUntrusted('CANDIDATE_NAME', body.candidateName) : '',
+          body.candidateTitle ? wrapUntrusted('CANDIDATE_TITLE', body.candidateTitle) : '',
+          body.candidateCompany ? wrapUntrusted('CANDIDATE_COMPANY', body.candidateCompany) : '',
+          body.candidateEmail ? wrapUntrusted('CANDIDATE_EMAIL', body.candidateEmail) : '',
+          body.candidateSnippet ? wrapUntrusted('SNIPPET', body.candidateSnippet) : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        maxTokens: 200,
+        temperature: 0.1,
+        timeoutMs: 8000,
+      });
+      const parsed = (typeof aiRes.data === 'string' ? parseJsonLoose(aiRes.data) : aiRes.data) as {
+        isRightCompany?: unknown;
+        tag?: unknown;
+        confidence?: unknown;
+        reason?: unknown;
+      } | null;
+      if (!parsed || typeof parsed !== 'object') return base;
+      const validTags: CareerContactRoleTag[] = ['CEO', 'CTO', 'HM', 'HR', 'REFERRAL', 'WRONG'];
+      const tag = validTags.includes(parsed.tag as CareerContactRoleTag) ? (parsed.tag as CareerContactRoleTag) : base.tag;
+      const isRightCompany = typeof parsed.isRightCompany === 'boolean' ? parsed.isRightCompany : base.isRightCompany;
+      return {
+        isRightCompany: isRightCompany && tag !== 'WRONG',
+        tag: isRightCompany ? tag : 'WRONG',
+        confidence:
+          typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence)
+            ? Math.max(0, Math.min(100, Math.round(parsed.confidence)))
+            : base.confidence,
+        reason: clean(parsed.reason, 180) || base.reason,
+        usedAi: true,
+      };
+    } catch {
+      return base;
+    }
   }
 
   @Post('plan')

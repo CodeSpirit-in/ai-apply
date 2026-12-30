@@ -15,7 +15,7 @@ import { applicationContactSearches } from '@applypilot/config';
 import { API_BASE, extensionApi, extensionFetchRaw, getTokens, saveTokens, tokenUserId } from '../lib/api';
 import { createHiringPost, hiringPostKey, linkedInPostSource, type HiringPostLink } from '../lib/hiring-post';
 import { ensureHiringPostMenu, ensureOutreachContactMenu, HIRING_POST_MENU, OUTREACH_CONTACT_MENU } from './hiring-post-menu';
-import { composeLinkedInDraftInTab, scanCareerContactsInChrome } from './career-contacts';
+import { composeLinkedInDraftInTab, fetchRocketReachEmailForPerson, findLeadershipContactViaGoogle, scanCareerContactsInChrome } from './career-contacts';
 import { APPLICATION_OUTREACH_PATH, contactSelectionForAccount, contactSelectionKey, parseOutreachContactSelection, type StoredContactSelection } from '../lib/outreach-contact-selection';
 import { withNativeDialogGuard } from '../lib/dialog-guard';
 import { tryUploadGoogleFormFiles } from '../lib/google-forms-upload';
@@ -1198,6 +1198,74 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return composeLinkedInDraftInTab({ linkedinUrl, text, openerTabId: tabId, windowId: tab?.windowId });
     })().then(sendResponse, (err: unknown) =>
       sendResponse({ error: err instanceof Error ? err.message : 'Could not open LinkedIn composer.' }),
+    );
+    return true;
+  }
+
+  if (message?.type === 'BRIDGE_FETCH_ROCKETREACH_EMAIL') {
+    const tab = sender.tab;
+    const tabId = tab?.id;
+    if (!isTrustedWebBridge || tabId == null || !isApplicationOutreachTab(sender.url ?? tab?.url)) return false;
+    const userId = message.payload?.userId;
+    const name = typeof message.payload?.name === 'string' ? message.payload.name.trim().slice(0, 120) : '';
+    const roleQuery = typeof message.payload?.roleQuery === 'string' ? message.payload.roleQuery.trim().slice(0, 80) : '';
+    const company = typeof message.payload?.company === 'string' ? message.payload.company.trim().slice(0, 160) : '';
+    const companyDomain = typeof message.payload?.companyDomain === 'string' ? message.payload.companyDomain.trim().slice(0, 200) : undefined;
+    const excludeEmails = Array.isArray(message.payload?.excludeEmails)
+      ? message.payload.excludeEmails.filter((e: unknown): e is string => typeof e === 'string').slice(0, 10)
+      : undefined;
+    if ((!name && !roleQuery) || !company) {
+      sendResponse({ error: 'Company and contact name or role are required.' });
+      return false;
+    }
+    void (async () => {
+      const { accessToken } = await getTokens();
+      const owner = tokenUserId(accessToken);
+      if (!owner || owner !== userId) return { error: 'Sign in to the same JobSpirit account in Chrome and on this page.' };
+      return fetchRocketReachEmailForPerson({
+        name: name || undefined,
+        roleQuery: roleQuery || undefined,
+        company,
+        companyDomain,
+        excludeEmails,
+        openerTabId: tabId,
+        windowId: tab?.windowId,
+      });
+    })().then(sendResponse, (err: unknown) =>
+      sendResponse({ error: err instanceof Error ? err.message : 'Could not grab email from RocketReach.' }),
+    );
+    return true;
+  }
+
+  if (message?.type === 'BRIDGE_FIND_LEADERSHIP_CONTACT') {
+    const tab = sender.tab;
+    const tabId = tab?.id;
+    if (!isTrustedWebBridge || tabId == null || !isApplicationOutreachTab(sender.url ?? tab?.url)) return false;
+    const userId = message.payload?.userId;
+    const roleQuery = typeof message.payload?.roleQuery === 'string' ? message.payload.roleQuery.trim().slice(0, 80) : '';
+    const company = typeof message.payload?.company === 'string' ? message.payload.company.trim().slice(0, 160) : '';
+    const companyDomain = typeof message.payload?.companyDomain === 'string' ? message.payload.companyDomain.trim().slice(0, 200) : undefined;
+    const excludeEmails = Array.isArray(message.payload?.excludeEmails)
+      ? message.payload.excludeEmails.filter((e: unknown): e is string => typeof e === 'string').slice(0, 10)
+      : undefined;
+    if (!roleQuery || !company) {
+      sendResponse({ error: 'Company and role keyword are required.' });
+      return false;
+    }
+    void (async () => {
+      const { accessToken } = await getTokens();
+      const owner = tokenUserId(accessToken);
+      if (!owner || owner !== userId) return { error: 'Sign in to the same JobSpirit account in Chrome and on this page.' };
+      return findLeadershipContactViaGoogle({
+        roleQuery,
+        company,
+        companyDomain,
+        excludeEmails,
+        openerTabId: tabId,
+        windowId: tab?.windowId,
+      });
+    })().then(sendResponse, (err: unknown) =>
+      sendResponse({ error: err instanceof Error ? err.message : 'Could not find leadership contact.' }),
     );
     return true;
   }

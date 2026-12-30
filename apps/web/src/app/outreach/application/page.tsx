@@ -4,13 +4,19 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
   CheckCircle2,
+  ClipboardCopy,
+  Download,
   ExternalLink,
   FileSearch,
+  Globe,
+  Linkedin,
+  ListChecks,
   Loader2,
   Mail,
   Send,
   Sparkles,
   Trash2,
+  UserPlus,
 } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { applicationContactSearches } from '@applypilot/config';
@@ -23,12 +29,14 @@ import type {
   CareerChromeScanStep,
   CareerCompanyCandidate,
   CareerCompanyInbox,
+  CareerContactEvaluation,
   CareerEmailEnrichmentResult,
   CareerEmailStatus,
   CareerOutreachPlan,
   CareerOutreachScan,
   CareerPublicFounder,
   CareerScannedPerson,
+  RocketReachEmailEntry,
 } from '@applypilot/shared-types';
 import { AppGate } from '@/components/app-gate';
 import { useAuth } from '@/components/providers';
@@ -38,6 +46,8 @@ import { safeHref } from '@/lib/safe-url';
 import {
   composeLinkedInViaExtension,
   dismissOutreachContactSelection,
+  fetchRocketReachEmailViaExtension,
+  findLeadershipContactViaExtension,
   openOutreachContactSearches,
   readOutreachContactSelection,
   scanCareerContactsViaExtension,
@@ -47,20 +57,77 @@ import { CareerRunActivity, type CareerRunEvent } from './career-run-activity';
 
 const blankPosting: ApplicationOutreachPosting = { url: '', company: '', role: '', description: '' };
 const blankContact: ApplicationOutreachContact = { id: '', name: '', title: '', track: 'REFERRAL' };
-const select = 'h-10 w-full rounded-lg border border-border bg-background px-3 text-sm';
-const linkStyle = 'text-sm font-medium text-primary underline underline-offset-4';
-const emailValid = (value: string) => /^[^\s<>,@]+@[^\s<>,@]+\.[^\s<>,@]+$/.test(value.trim());
+const selectClass = 'h-10 w-full rounded-lg border border-border bg-background px-3 text-sm';
+const pillLinkClass =
+  'inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground transition hover:border-primary/50 hover:text-primary';
+const emailValid = (value: string) => {
+  const clean = value.trim().toLowerCase();
+  if (!/^[^\s<>,@]+@[^\s<>,@]+\.[^\s<>,@]+$/.test(clean)) return false;
+  const local = clean.split('@')[0] ?? '';
+  return !/\.(?:com|in|co|io|ai|org|net|app|dev|fr|de|uk|us|edu|gov|me|biz|info|xyz|co\.in|co\.uk)$/i.test(local);
+};
 const describeError = (e: unknown) => (e instanceof Error ? e.message : 'The action could not be completed.');
+const normName = (v: string) => v.toLowerCase().replace(/\s+/g, ' ').trim();
+const isInboxContact = (c: { id?: string; reason?: string }) =>
+  Boolean(c.id?.startsWith('inbox-') || c.reason === 'Direct company inbox');
+
 const emailStatusMeta = (status?: CareerEmailStatus): { label: string; tone: 'green' | 'amber' | 'neutral' } | null => {
   if (status === 'verified') return { label: 'Verified ✓', tone: 'green' };
   if (status === 'published') return { label: 'Published', tone: 'green' };
-  if (status === 'catch_all') return { label: 'Catch-all · Likely', tone: 'amber' };
-  if (status === 'likely_pattern') return { label: 'Pattern · Unverified', tone: 'amber' };
+  if (status === 'catch_all') return { label: 'Catch-all', tone: 'amber' };
+  if (status === 'likely_pattern') return { label: 'Pattern', tone: 'amber' };
   if (status === 'unavailable') return { label: 'Not found', tone: 'neutral' };
   return null;
 };
+
 const linkedInSearch = (type: 'people' | 'companies', terms: string) =>
   `https://www.linkedin.com/search/results/${type}/?keywords=${encodeURIComponent(terms)}`;
+const rocketReachGoogleSearch = (company: string, query: string) =>
+  `https://www.google.com/search?q=${encodeURIComponent(`${company} ${query} rocketreach`)}`;
+
+const CEO_SLOT_RE = /\b(?:ceo|chief executive officer|co[\s-]?founder|founder|founding|managing director|cpo|coo|chief product officer)\b/i;
+const CTO_SLOT_RE = /\b(?:cto|chief technology officer|vp\s+(?:of\s+)?engineering|head\s+of\s+engineering)\b/i;
+const TECH_HR_SLOT_RE = /\b(?:technical|tech|it|engineering|software|product|data)\s+(?:hr|recruiter|recruiting|talent(?:\s+(?:acquisition|partner|lead))?)\b|\btalent\s+sourcer\b/i;
+const HR_SLOT_RE = /recruit|talent acquisition|talent lead|talent partner|head of talent|human resources|\bhr\b|\bhrbp\b|hr business partner|people operations|people partner|head of people|vp people|chro|chief people officer|hiring lead|staffing/i;
+const HM_SLOT_RE = /hiring manager|engineering manager|product manager|analytics manager|data manager|head of|director|vp of|vice president|team lead|\bmanager\b/i;
+
+type LeadershipSlotKey = 'CEO' | 'CTO' | 'HM' | 'HR';
+
+const LEADERSHIP_SLOTS: Array<{
+  key: LeadershipSlotKey;
+  label: string;
+  liQuery: (company: string, role: string) => string;
+  rrQuery: string;
+}> = [
+  { key: 'CEO', label: 'CEO / Founder', liQuery: (c) => `${c} CEO`, rrQuery: 'CEO' },
+  { key: 'CTO', label: 'CTO / Eng Lead', liQuery: (c) => `${c} CTO`, rrQuery: 'CTO' },
+  { key: 'HM', label: 'Hiring Manager', liQuery: (c, r) => `${c} "Hiring Manager" ${r.split(/\s+-\s+|\s+\|/)[0]}`.trim(), rrQuery: 'Hiring Manager' },
+  { key: 'HR', label: 'HR / Tech HR', liQuery: (c) => `${c} Recruiter`, rrQuery: 'HR' },
+];
+
+function matchesSlot(slot: LeadershipSlotKey, person: { title?: string; reason?: string; id?: string }): boolean {
+  if (isInboxContact(person)) return false;
+  const text = `${person.title || ''} ${person.reason || ''}`;
+  if (slot === 'CEO') return CEO_SLOT_RE.test(text);
+  if (slot === 'CTO') return CTO_SLOT_RE.test(text);
+  if (slot === 'HR') return TECH_HR_SLOT_RE.test(text) || HR_SLOT_RE.test(text);
+  return (
+    !TECH_HR_SLOT_RE.test(text) &&
+    !HR_SLOT_RE.test(text) &&
+    !CEO_SLOT_RE.test(text) &&
+    !CTO_SLOT_RE.test(text) &&
+    HM_SLOT_RE.test(text)
+  );
+}
+
+function slotBadgeLabel(person: { title?: string; reason?: string; track?: 'HIRING' | 'REFERRAL'; id?: string }): string {
+  if (isInboxContact(person)) return 'Inbox';
+  if (matchesSlot('CEO', person)) return 'CEO/Founder';
+  if (matchesSlot('CTO', person)) return 'CTO';
+  if (matchesSlot('HM', person)) return 'Hiring Mgr';
+  if (matchesSlot('HR', person)) return TECH_HR_SLOT_RE.test(person.title || '') ? 'Tech HR' : 'HR';
+  return person.track === 'REFERRAL' ? 'Referral' : 'Team';
+}
 
 type Medium = 'EMAIL' | 'DM' | 'NOTE';
 interface GmailStatus { connected: boolean; email: string | null }
@@ -87,6 +154,23 @@ interface ContactDraftSnapshot {
   resumeId?: string;
   resumeName?: string;
   sentTo: string;
+}
+
+interface UnifiedPersonRow {
+  key: string;
+  id?: string;
+  name: string;
+  title: string;
+  track: 'HIRING' | 'REFERRAL';
+  workEmail?: string;
+  emailStatus?: CareerEmailStatus;
+  emailEvidence?: string;
+  emailAlternates?: string[];
+  linkedinUrl?: string;
+  reason?: string;
+  source?: ApplicationOutreachContact['source'];
+  inDrafts: boolean;
+  isFounder?: boolean;
 }
 
 const ROLE_TAG_PREFIX = /^\[Role:\s*([^\]]{1,40})\]\s*/i;
@@ -125,6 +209,15 @@ function draftRequest(
   };
 }
 
+function emailRowScore(p: { workEmail?: string; emailStatus?: CareerEmailStatus; linkedinUrl?: string; inDrafts?: boolean }): number {
+  let score = 0;
+  if (p.emailStatus === 'verified' || p.emailStatus === 'published') score += 50;
+  else if (p.workEmail && emailValid(p.workEmail)) score += 30;
+  if (p.linkedinUrl) score += 10;
+  if (p.inDrafts) score += 5;
+  return score;
+}
+
 export default function ApplicationOutreachPage() {
   return (
     <AppGate>
@@ -143,6 +236,7 @@ function ApplicationOutreach() {
   const [hasScanned, setHasScanned] = useState(false);
   const [roleIndex, setRoleIndex] = useState<number | null>(null);
   const [activity, setActivity] = useState<CareerRunEvent[]>([]);
+  const [showActivity, setShowActivity] = useState(false);
   const nextEvent = useRef(0);
   const [key, setKey] = useState('');
   const [contacts, setContacts] = useState<ApplicationOutreachContact[]>([]);
@@ -159,6 +253,9 @@ function ApplicationOutreach() {
   const [showBatchConfirm, setShowBatchConfirm] = useState(false);
   const [excludedBatchIds, setExcludedBatchIds] = useState<string[]>([]);
   const [batchSending, setBatchSending] = useState(false);
+  const [sendingSummary, setSendingSummary] = useState(false);
+  const [grabbingKey, setGrabbingKey] = useState('');
+  const [rrEmailsByPerson, setRrEmailsByPerson] = useState<Record<string, RocketReachEmailEntry[]>>({});
   const [sentOverrides, setSentOverrides] = useState<Record<string, string>>({});
   const enrichSeqRef = useRef(0);
   const [manual, setManual] = useState<ApplicationOutreachContact>(blankContact);
@@ -188,8 +285,11 @@ function ApplicationOutreach() {
           contacts?: ApplicationOutreachContact[];
           alternates?: ApplicationOutreachContact[];
           altReferrals?: ApplicationOutreachContact[];
+          scannedPeople?: CareerScannedPerson[];
+          companyCandidates?: CareerCompanyCandidate[];
           enrichment?: CareerEmailEnrichmentResult | null;
           aiPlan?: CareerOutreachPlan | null;
+          rrEmailsByPerson?: Record<string, RocketReachEmailEntry[]>;
           sentOverrides?: Record<string, string>;
         };
         if (saved.careerUrl) setCareerUrl(saved.careerUrl);
@@ -198,11 +298,23 @@ function ApplicationOutreach() {
           setHasScanned(true);
         }
         if (saved.companyDomain) setCompanyDomain(saved.companyDomain);
-        if (Array.isArray(saved.contacts) && saved.contacts.length) setContacts(saved.contacts);
-        if (Array.isArray(saved.alternates)) setAlternates(saved.alternates);
-        if (Array.isArray(saved.altReferrals)) setAltReferrals(saved.altReferrals);
+        const dropBadEmail = <T extends { workEmail?: string }>(item: T): T =>
+          item.workEmail && !emailValid(item.workEmail) ? { ...item, workEmail: undefined, emailStatus: undefined } : item;
+        if (Array.isArray(saved.contacts) && saved.contacts.length) setContacts(saved.contacts.map(dropBadEmail));
+        if (Array.isArray(saved.alternates)) setAlternates(saved.alternates.map(dropBadEmail));
+        if (Array.isArray(saved.altReferrals)) setAltReferrals(saved.altReferrals.map(dropBadEmail));
+        if (Array.isArray(saved.scannedPeople)) setScannedPeople(saved.scannedPeople.map(dropBadEmail));
+        if (Array.isArray(saved.companyCandidates)) setCompanyCandidates(saved.companyCandidates);
         if (saved.enrichment) setEnrichment(saved.enrichment);
         if (saved.aiPlan) setAiPlan(saved.aiPlan);
+        if (saved.rrEmailsByPerson) {
+          const cleanedRr: Record<string, RocketReachEmailEntry[]> = {};
+          for (const [k, list] of Object.entries(saved.rrEmailsByPerson)) {
+            const validList = list.filter((e) => emailValid(e.email));
+            if (validList.length) cleanedRr[k] = validList;
+          }
+          setRrEmailsByPerson(cleanedRr);
+        }
         if (saved.sentOverrides) setSentOverrides(saved.sentOverrides);
       }
     } catch {
@@ -213,7 +325,7 @@ function ApplicationOutreach() {
       const gmailEvent = params.get('gmail');
       if (gmailEvent === 'connected') {
         const email = params.get('email') || '';
-        setNotice(`Gmail connected${email ? ` (${email})` : ''} — ready to send emails in 1 click!`);
+        setNotice(`Gmail connected${email ? ` (${email})` : ''} — ready to send emails & summary in 1 click!`);
         void qc.invalidateQueries({ queryKey: ['gmail-status'] });
         window.history.replaceState({}, '', window.location.pathname);
       } else if (gmailEvent === 'error') {
@@ -237,15 +349,33 @@ function ApplicationOutreach() {
           contacts,
           alternates,
           altReferrals,
+          scannedPeople,
+          companyCandidates,
           enrichment,
           aiPlan,
+          rrEmailsByPerson,
           sentOverrides,
         }),
       );
     } catch {
       /* ignore storage quota */
     }
-  }, [userId, hasScanned, careerUrl, posting, companyDomain, contacts, alternates, altReferrals, enrichment, aiPlan, sentOverrides]);
+  }, [
+    userId,
+    hasScanned,
+    careerUrl,
+    posting,
+    companyDomain,
+    contacts,
+    alternates,
+    altReferrals,
+    scannedPeople,
+    companyCandidates,
+    enrichment,
+    aiPlan,
+    rrEmailsByPerson,
+    sentOverrides,
+  ]);
 
   const connectGmailHere = () =>
     run('Starting Gmail connect…', async () => {
@@ -269,8 +399,8 @@ function ApplicationOutreach() {
     const map = new Map<string, { sentAt: string; subject: string }>();
     for (const row of history.data?.items ?? []) {
       if (row.status !== 'SENT' || !row.recipientEmail) continue;
-      const key = row.recipientEmail.trim().toLowerCase();
-      if (!map.has(key)) map.set(key, { sentAt: row.sentAt || '', subject: row.subject || '' });
+      const k = row.recipientEmail.trim().toLowerCase();
+      if (!map.has(k)) map.set(k, { sentAt: row.sentAt || '', subject: row.subject || '' });
     }
     return map;
   }, [history.data]);
@@ -280,8 +410,15 @@ function ApplicationOutreach() {
     staleTime: 60 * 60 * 1000,
   });
 
-  const profileId = selectedProfile || profiles.data?.find((profile) => profile.isDefault)?.id || profiles.data?.[0]?.id || '';
+  const profileId = selectedProfile || profiles.data?.find((p) => p.isDefault)?.id || profiles.data?.[0]?.id || '';
   const confirmed = Boolean(posting.company.trim() && posting.role.trim());
+  const companyLinkedinUrl = safeHref(posting.companyLinkedin || enrichment?.companyLinkedin);
+  const companyWebsiteUrl = safeHref(
+    posting.companyWebsite ||
+      enrichment?.websiteUrl ||
+      (companyDomain.trim() ? `https://${companyDomain.trim().replace(/^https?:\/\//i, '')}` : ''),
+  );
+  const companyPeopleUrl = companyLinkedinUrl ? `${companyLinkedinUrl.replace(/\/+$/, '')}/people/` : '';
 
   const record = useCallback((title: string, detail: string, needsAttention = false) => {
     const id = ++nextEvent.current;
@@ -404,7 +541,6 @@ function ApplicationOutreach() {
         })),
       }),
     }).catch(() => null);
-    // Drop stale response if user switched URL/role/company while this request was in flight.
     if (!res || seq !== enrichSeqRef.current) return null;
     setEnrichment(res);
     if (res.domain || res.websiteUrl || res.companyLinkedin) {
@@ -417,9 +553,9 @@ function ApplicationOutreach() {
       }));
     }
     if (res.results.length && activeContacts.length) {
-      const byName = new Map(res.results.map((r) => [r.name.toLowerCase(), r]));
+      const byName = new Map(res.results.map((r) => [normName(r.name), r]));
       const applyResult = (c: ApplicationOutreachContact): ApplicationOutreachContact => {
-        const hit = byName.get(c.name.toLowerCase());
+        const hit = byName.get(normName(c.name));
         if (!hit) return c;
         const keepExisting = Boolean(c.workEmail && hit.status !== 'verified' && hit.status !== 'published');
         return {
@@ -435,8 +571,6 @@ function ApplicationOutreach() {
       setAlternates((curr) => curr.map(applyResult));
       setAltReferrals((curr) => curr.map(applyResult));
     }
-    // When no contacts are loaded yet (right after pasting a job URL), auto-load up to 2 best verified/published contacts
-    // (Founders first, then top HR/Careers/Founders inbox) so drafts are immediately ready for 1-click email!
     let autoLoaded = 0;
     if (activeContacts.length === 0) {
       const autoContacts: ApplicationOutreachContact[] = [];
@@ -454,7 +588,7 @@ function ApplicationOutreach() {
           emailAlternates: f.emailAlternates,
           emailConfidence: f.emailConfidence,
           source: 'Company website',
-          reason: 'Public Founder',
+          reason: 'CEO / Founder',
         });
       }
       if (autoContacts.length < 2) {
@@ -506,39 +640,376 @@ function ApplicationOutreach() {
         return;
       }
       setNotice(
-        `Checked ${res.domain}: ${res.publicFounders.length} founder(s), ${res.companyInboxes.length} company inbox(es)${res.pattern ? `, pattern ${res.pattern}` : ''}.`,
+        `Checked ${res.domain}: ${res.publicFounders.length} founder(s), ${res.companyInboxes.length} inbox(es)${res.pattern ? `, pattern ${res.pattern}` : ''}.`,
       );
     });
 
-  const addFounderContact = (founder: CareerPublicFounder) => {
+  /** Explicitly runs natural Google -> RocketReach profile -> Work Email cell -> Get Contact Info drawer and grabs ALL unlocked emails. */
+  const grabEmailFromRocketReach = async (person: {
+    name?: string;
+    roleQuery?: string;
+    slotLabel?: string;
+    title?: string;
+    track?: 'HIRING' | 'REFERRAL';
+    id?: string;
+    linkedinUrl?: string;
+    useGoogleLinkedInFirst?: boolean;
+  }) => {
+    const label = person.name?.trim() || person.roleQuery?.trim() || '';
+    if (!userId || !posting.company.trim() || !label || grabbingKey) return;
+    const gKey = person.id || (person.name ? normName(person.name) : `slot:${person.roleQuery}`);
+    setGrabbingKey(gKey);
     setError('');
-    if (contacts.some((c) => c.name.toLowerCase() === founder.name.toLowerCase())) {
-      setNotice(`${founder.name} is already in your drafts below.`);
-      return;
+    setNotice(
+      person.useGoogleLinkedInFirst && person.roleQuery
+        ? `Step 1: Google "${posting.company} ${person.roleQuery} linkedin" → Step 2: RocketReach email…`
+        : `Searching Google ("${posting.company} ${label} rocketreach") & opening RocketReach in Chrome…`,
+    );
+    try {
+      const ownEmails = [user?.email, gmail.data?.email]
+        .filter((e): e is string => Boolean(e))
+        .map((e) => e.trim().toLowerCase());
+      const res =
+        person.useGoogleLinkedInFirst && person.roleQuery
+          ? await findLeadershipContactViaExtension(userId, {
+              roleQuery: person.roleQuery.trim(),
+              company: posting.company,
+              companyDomain: companyDomain.trim() || posting.companyDomain || enrichment?.domain,
+              excludeEmails: ownEmails,
+            })
+          : await fetchRocketReachEmailViaExtension(userId, {
+              name: person.name?.trim() || undefined,
+              roleQuery: person.roleQuery?.trim() || undefined,
+              company: posting.company,
+              companyDomain: companyDomain.trim() || posting.companyDomain || enrichment?.domain,
+              excludeEmails: ownEmails,
+            });
+      if (res.emailFormat && !enrichment?.pattern) {
+        setEnrichment((curr) => (curr ? { ...curr, pattern: res.emailFormat } : curr));
+      }
+      const fallbackType: 'personal' | 'work' = res.email && /@(gmail|yahoo|outlook|hotmail|icloud|proton)\./i.test(res.email) ? 'personal' : 'work';
+      const unlockedList: RocketReachEmailEntry[] = (
+        res.allEmails?.length
+          ? res.allEmails
+          : res.email
+            ? [{ email: res.email, type: fallbackType }]
+            : []
+      ).filter((e) => !ownEmails.includes(e.email.trim().toLowerCase()) && emailValid(e.email));
+      const primaryWork = unlockedList.find((e) => e.type === 'work')?.email || unlockedList[0]?.email;
+      const resolvedName = person.name?.trim() || res.name?.trim() || (primaryWork ? primaryWork.split('@')[0] : label);
+      const resolvedTitle = person.title?.trim() || res.title?.trim() || person.slotLabel || person.roleQuery || 'RocketReach contact';
+
+      if (!res.ok || (!primaryWork && !res.linkedinUrl)) {
+        const msg = res.message || `No unlocked email or LinkedIn profile found for ${label}.`;
+        setNotice(msg);
+        record(
+          res.authState === 'NEEDS_LOGIN' || res.authState === 'NEEDS_VERIFICATION' ? 'RocketReach paused' : 'Leadership lookup',
+          msg,
+          res.authState === 'NEEDS_LOGIN' || res.authState === 'NEEDS_VERIFICATION',
+        );
+        return { stopBatch: res.authState === 'NEEDS_LOGIN' || res.authState === 'NEEDS_VERIFICATION' || res.authState === 'LIMIT_REACHED' };
+      }
+
+      // If Google LinkedIn found a profile but RocketReach had no unlocked email yet, save the LinkedIn profile cleanly so the user can Connect immediately!
+      if (!primaryWork && res.linkedinUrl) {
+        const liName = res.name?.trim() || label;
+        const liTitle = res.title?.trim() || person.slotLabel || person.roleQuery || 'Leadership';
+        setScannedPeople((curr) =>
+          curr.some((sp) => normName(sp.name) === normName(liName))
+            ? curr.map((sp) => (normName(sp.name) === normName(liName) ? { ...sp, linkedinUrl: sp.linkedinUrl || res.linkedinUrl } : sp))
+            : [...curr, { name: liName, title: liTitle, company: res.company || posting.company, linkedinUrl: res.linkedinUrl, source: 'LinkedIn tab' }],
+        );
+        setNotice(`Found ${liName} on LinkedIn (${res.linkedinUrl}) — no unlocked email yet.`);
+        record('LinkedIn profile found', `${liName} · ${liTitle} (${res.linkedinUrl})`);
+        return { stopBatch: false };
+      }
+
+      // AI-evaluate whether this RocketReach profile actually belongs to the target company & assign the accurate role tag!
+      let aiTagReason = person.slotLabel || slotBadgeLabel({ title: resolvedTitle, track: person.track ?? 'HIRING' });
+      let aiTrack: 'HIRING' | 'REFERRAL' = person.track ?? 'HIRING';
+      let aiBadgeNote = '';
+      try {
+        const targetSlot =
+          person.roleQuery === 'CEO'
+            ? 'CEO'
+            : person.roleQuery === 'CTO'
+              ? 'CTO'
+              : person.roleQuery === 'HR'
+                ? 'HR'
+                : person.roleQuery === 'Hiring Manager'
+                  ? 'HM'
+                  : undefined;
+        const ev = await apiFetch<CareerContactEvaluation>('/outreach/application/evaluate-contact', {
+          method: 'POST',
+          body: JSON.stringify({
+            company: posting.company,
+            role: posting.role,
+            companyDomain: companyDomain.trim() || posting.companyDomain || enrichment?.domain,
+            targetSlot,
+            candidateName: resolvedName,
+            candidateTitle: resolvedTitle,
+            candidateCompany: res.company,
+            candidateEmail: primaryWork,
+          }),
+        });
+        if (!ev.isRightCompany || ev.tag === 'WRONG') {
+          const skipMsg = `Skipped ${resolvedName}${res.company ? ` (${res.company})` : ''} — ${ev.usedAi ? 'AI' : 'check'} flagged wrong match: ${ev.reason}`;
+          setNotice(skipMsg);
+          record('AI rejected wrong contact', skipMsg, true);
+          return { stopBatch: false };
+        }
+        aiTagReason =
+          ev.tag === 'CEO'
+            ? 'CEO / Founder'
+            : ev.tag === 'CTO'
+              ? 'CTO / Eng Lead'
+              : ev.tag === 'HM'
+                ? 'Hiring Manager'
+                : ev.tag === 'HR'
+                  ? 'HR / Tech HR'
+                  : 'Referral';
+        aiTrack = ev.tag === 'REFERRAL' ? 'REFERRAL' : 'HIRING';
+        aiBadgeNote = ` · ${ev.usedAi ? 'AI verified' : 'Verified'} ${aiTagReason}`;
+      } catch {
+        /* keep deterministic slot label if evaluation endpoint unreachable */
+      }
+
+      // Save ALL emails returned by RocketReach (work + personal!) keyed by person
+      setRrEmailsByPerson((prev) => {
+        const k = normName(resolvedName);
+        const merged = new Map<string, RocketReachEmailEntry>();
+        for (const item of [...(prev[k] ?? []), ...unlockedList]) {
+          merged.set(item.email.toLowerCase(), item);
+        }
+        return { ...prev, [k]: Array.from(merged.values()) };
+      });
+
+      // Validate the primary email honestly right away
+      let checkedStatus: CareerEmailStatus = 'published';
+      let checkedEvidence = `Grabbed from RocketReach${res.profileUrl ? ` (${res.profileUrl})` : ''}${aiBadgeNote}`;
+      let checkedConfidence = 75;
+      try {
+        const check = await apiFetch<{
+          email: string;
+          status: CareerEmailStatus;
+          confidence: number;
+          evidence: string;
+        }>('/outreach/application/validate-email', {
+          method: 'POST',
+          body: JSON.stringify({ email: primaryWork }),
+        });
+        checkedStatus = check.status;
+        checkedEvidence = `${check.evidence} · RocketReach${aiBadgeNote}`;
+        checkedConfidence = check.confidence;
+      } catch {
+        /* keep RocketReach published status */
+      }
+
+      const altEmailStrings = unlockedList.map((e) => e.email).filter((e) => e.toLowerCase() !== primaryWork.toLowerCase());
+      const patchPerson = (c: ApplicationOutreachContact): ApplicationOutreachContact =>
+        normName(c.name) === normName(resolvedName) || (person.id && c.id === person.id)
+          ? {
+              ...c,
+              workEmail: primaryWork,
+              emailStatus: checkedStatus,
+              emailEvidence: checkedEvidence,
+              emailConfidence: checkedConfidence,
+              emailAlternates: Array.from(new Set([...(c.emailAlternates ?? []), ...altEmailStrings])),
+              linkedinUrl: c.linkedinUrl || res.linkedinUrl || person.linkedinUrl,
+              source: 'RocketReach tab',
+              reason: aiTagReason,
+            }
+          : c;
+
+      const existsInContacts = contacts.some((c) => normName(c.name) === normName(resolvedName));
+      const existsInAlts = [...alternates, ...altReferrals].some((c) => normName(c.name) === normName(resolvedName));
+      setContacts((curr) => curr.map(patchPerson));
+      setAlternates((curr) => curr.map(patchPerson));
+      setAltReferrals((curr) => curr.map(patchPerson));
+      setScannedPeople((curr) => {
+        const has = curr.some((sp) => normName(sp.name) === normName(resolvedName));
+        if (has) {
+          return curr.map((sp) =>
+            normName(sp.name) === normName(resolvedName)
+              ? { ...sp, workEmail: primaryWork, linkedinUrl: sp.linkedinUrl || res.linkedinUrl }
+              : sp,
+          );
+        }
+        return [
+          ...curr,
+          {
+            name: resolvedName,
+            title: resolvedTitle,
+            company: res.company || posting.company,
+            workEmail: primaryWork,
+            linkedinUrl: res.linkedinUrl || person.linkedinUrl,
+            source: 'RocketReach tab',
+          },
+        ];
+      });
+      setEnrichment((curr) =>
+        curr
+          ? {
+              ...curr,
+              publicFounders: curr.publicFounders.map((f) =>
+                normName(f.name) === normName(resolvedName)
+                  ? {
+                      ...f,
+                      email: primaryWork,
+                      emailStatus: checkedStatus,
+                      emailEvidence: checkedEvidence,
+                      emailConfidence: checkedConfidence,
+                    }
+                  : f,
+              ),
+            }
+          : curr,
+      );
+      if (!existsInContacts && !existsInAlts) {
+        const max = aiTrack === 'HIRING' ? 4 : 2;
+        const newContact: ApplicationOutreachContact = {
+          id: `rr-${resolvedName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24)}`,
+          name: resolvedName,
+          title: resolvedTitle,
+          track: aiTrack,
+          workEmail: primaryWork,
+          emailStatus: checkedStatus,
+          emailEvidence: checkedEvidence,
+          emailAlternates: altEmailStrings,
+          emailConfidence: checkedConfidence,
+          linkedinUrl: res.linkedinUrl || person.linkedinUrl,
+          source: 'RocketReach tab',
+          reason: aiTagReason,
+        };
+        if (contacts.filter((c) => c.track === aiTrack).length < max) {
+          setContacts((curr) => [...curr, newContact]);
+        } else if (aiTrack === 'HIRING') {
+          setAlternates((curr) => [...curr, newContact]);
+        } else {
+          setAltReferrals((curr) => [...curr, newContact]);
+        }
+      }
+      setNotice(
+        `Grabbed ${unlockedList.length} email${unlockedList.length === 1 ? '' : 's'} for ${resolvedName} [${aiTagReason}]: ${unlockedList.map((e) => e.email).join(', ')}`,
+      );
+      record('RocketReach emails grabbed', `${resolvedName} [${aiTagReason}] → ${unlockedList.map((e) => `${e.email} (${e.type})`).join(', ')}`);
+      return { stopBatch: false };
+    } catch (e) {
+      const msg = describeError(e);
+      setError(msg);
+      record('RocketReach lookup failed', msg, true);
+      return { stopBatch: false };
+    } finally {
+      setGrabbingKey('');
     }
-    const hiring = contacts.filter((c) => c.track === 'HIRING');
-    if (hiring.length >= 4) {
-      setError('Remove one hiring contact before adding another (max 4).');
-      return;
-    }
-    setContacts((curr) => [
-      ...curr,
-      {
-        id: `founder-${founder.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24)}`,
-        name: founder.name,
-        title: founder.title || 'Founder',
-        track: 'HIRING',
-        workEmail: founder.email,
-        emailStatus: founder.emailStatus,
-        emailEvidence: founder.emailEvidence,
-        emailAlternates: founder.emailAlternates,
-        emailConfidence: founder.emailConfidence,
-        source: 'Company website',
-        reason: 'Public Founder',
-      },
-    ]);
-    record('Founder added to drafts', `${founder.name}${founder.email ? ` · ${founder.email}` : ''}`);
   };
+
+  const grabAllMissingLeadership = async () => {
+    if (!userId || !confirmed || grabbingKey) return;
+    const targets = leadershipSlots.filter((s) => !s.match?.workEmail || !s.match?.linkedinUrl);
+    if (!targets.length) {
+      setNotice('All 4 leadership slots (CEO, CTO, Hiring Manager, HR) already have LinkedIn + email!');
+      return;
+    }
+    for (const slot of targets) {
+      const result = await grabEmailFromRocketReach({
+        name: slot.match?.name,
+        roleQuery: slot.match ? undefined : slot.rrQuery,
+        slotLabel: slot.label,
+        title: slot.match?.title,
+        track: 'HIRING',
+        id: slot.match?.id,
+        linkedinUrl: slot.match?.linkedinUrl,
+        useGoogleLinkedInFirst: !slot.match?.linkedinUrl,
+      });
+      if (result?.stopBatch) break;
+    }
+  };
+
+  const quickConnectOnLinkedIn = async (person: { name: string; title?: string; linkedinUrl?: string }) => {
+    if (!userId || !person.linkedinUrl) return;
+    const first = person.name.split(/\s+/)[0] || person.name;
+    const note = `Hi ${first}, saw your work at ${posting.company}. I'm interested in the ${posting.role} role and would love to connect!`.slice(0, 200);
+    setNotice(`Opening ${person.name} on LinkedIn & typing connection note (review & click Send)…`);
+    try {
+      const res = await composeLinkedInViaExtension(userId, person.linkedinUrl, note);
+      if (res.ok) {
+        setNotice(`Connection note typed for ${person.name} — review it on LinkedIn and click Send.`);
+        record('LinkedIn note typed', `${person.name} · Waiting for your Send click`);
+      } else {
+        await navigator.clipboard?.writeText(note).catch(() => undefined);
+        setNotice(res.reason || 'Note copied — paste it into LinkedIn.');
+      }
+    } catch (err) {
+      setError(describeError(err));
+    }
+  };
+
+  const addPersonToDrafts = (person: {
+    id?: string;
+    name: string;
+    title: string;
+    track: 'HIRING' | 'REFERRAL';
+    workEmail?: string;
+    emailStatus?: CareerEmailStatus;
+    emailEvidence?: string;
+    emailAlternates?: string[];
+    linkedinUrl?: string;
+    source?: ApplicationOutreachContact['source'];
+    reason?: string;
+  }) => {
+    setError('');
+    if (contacts.some((c) => normName(c.name) === normName(person.name))) {
+      setNotice(`${person.name} is already in your drafts below.`);
+      return;
+    }
+    const max = person.track === 'HIRING' ? 4 : 2;
+    const currentInTrack = contacts.filter((c) => c.track === person.track);
+    const contactObj: ApplicationOutreachContact = {
+      id: person.id || `pick-${person.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24)}`,
+      name: person.name,
+      title: person.title || (person.track === 'HIRING' ? 'Hiring contact' : 'Team member'),
+      track: person.track,
+      workEmail: person.workEmail,
+      emailStatus: person.emailStatus,
+      emailEvidence: person.emailEvidence,
+      emailAlternates: person.emailAlternates,
+      linkedinUrl: person.linkedinUrl,
+      source: person.source || 'LinkedIn tab',
+      reason: person.reason || slotBadgeLabel({ title: person.title, track: person.track }),
+    };
+    if (currentInTrack.length >= max) {
+      // Swap out the last slot cleanly (preferring to keep verified contacts!)
+      const evictCandidate = [...currentInTrack].reverse().find((c) => !c.workEmail) || currentInTrack[currentInTrack.length - 1];
+      setContacts((curr) => [...curr.filter((c) => c.id !== evictCandidate.id), contactObj]);
+      if (person.track === 'HIRING') {
+        setAlternates((curr) => [...curr.filter((a) => normName(a.name) !== normName(person.name)), evictCandidate]);
+      } else {
+        setAltReferrals((curr) => [...curr.filter((a) => normName(a.name) !== normName(person.name)), evictCandidate]);
+      }
+      setNotice(`Added ${person.name} to drafts (moved ${evictCandidate.name} to alternates).`);
+    } else {
+      setContacts((curr) => [...curr, contactObj]);
+      if (person.track === 'HIRING') setAlternates((curr) => curr.filter((a) => normName(a.name) !== normName(person.name)));
+      else setAltReferrals((curr) => curr.filter((a) => normName(a.name) !== normName(person.name)));
+      setNotice(`Added ${person.name} to personalized drafts below.`);
+    }
+    record('Added to drafts', `${person.name}${person.workEmail ? ` · ${person.workEmail}` : ''}`);
+  };
+
+  const addFounderContact = (founder: CareerPublicFounder) =>
+    addPersonToDrafts({
+      id: `founder-${founder.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24)}`,
+      name: founder.name,
+      title: founder.title || 'Founder',
+      track: 'HIRING',
+      workEmail: founder.email,
+      emailStatus: founder.emailStatus,
+      emailEvidence: founder.emailEvidence,
+      emailAlternates: founder.emailAlternates,
+      source: 'Company website',
+      reason: 'CEO / Founder',
+    });
 
   const addCompanyInboxContact = (inbox: CareerCompanyInbox) => {
     setError('');
@@ -546,27 +1017,17 @@ function ApplicationOutreach() {
       setNotice(`${inbox.email} is already in your drafts below.`);
       return;
     }
-    const hiring = contacts.filter((c) => c.track === 'HIRING');
-    if (hiring.length >= 4) {
-      setError('Remove one hiring contact before adding another (max 4).');
-      return;
-    }
-    setContacts((curr) => [
-      ...curr,
-      {
-        id: `inbox-${inbox.email.replace(/[^a-z0-9]+/g, '-').slice(0, 28)}`,
-        name: `${posting.company} ${inbox.label.replace(/\s*\(.*\)\s*$/, '')}`,
-        title: inbox.label.replace(/\s*\(.*\)\s*$/, ''),
-        track: 'HIRING',
-        workEmail: inbox.email,
-        emailStatus: inbox.status,
-        emailEvidence: inbox.sourceUrl ? `Published on ${inbox.sourceUrl}` : `Company inbox on ${enrichment?.domain || companyDomain}`,
-        emailConfidence: inbox.confidence,
-        source: 'Company website',
-        reason: 'Direct company inbox',
-      },
-    ]);
-    record('Company inbox added', inbox.email);
+    addPersonToDrafts({
+      id: `inbox-${inbox.email.replace(/[^a-z0-9]+/g, '-').slice(0, 28)}`,
+      name: `${posting.company} ${inbox.label.replace(/\s*\(.*\)\s*$/, '')}`,
+      title: inbox.label.replace(/\s*\(.*\)\s*$/, ''),
+      track: 'HIRING',
+      workEmail: inbox.email,
+      emailStatus: inbox.status,
+      emailEvidence: inbox.sourceUrl ? `Published on ${inbox.sourceUrl}` : `Company inbox on ${enrichment?.domain || companyDomain}`,
+      source: 'Company website',
+      reason: 'Direct company inbox',
+    });
   };
 
   const prepareContactSearches = async (role: ApplicationOutreachPosting) => {
@@ -625,6 +1086,7 @@ function ApplicationOutreach() {
       setScanPausedForAuth(false);
       setDraftSnapshots({});
       setSentOverrides({});
+      setRrEmailsByPerson({});
       setShowBatchConfirm(false);
       const result = await apiFetch<CareerOutreachScan>('/outreach/application/scan', {
         method: 'POST',
@@ -663,6 +1125,7 @@ function ApplicationOutreach() {
       setScanPausedForAuth(false);
       setDraftSnapshots({});
       setSentOverrides({});
+      setRrEmailsByPerson({});
       setPosting(role);
       await prepareRole(role, scan.posting.url);
     });
@@ -699,26 +1162,21 @@ function ApplicationOutreach() {
     run('Asking AI where to click & who to message…', async () => {
       const plan = await requestAiPlan({ candidates: companyCandidates, people: scannedPeople });
       if (!plan) throw new Error('Could not build AI outreach guide right now.');
-      record(
-        plan.usedAi ? 'AI outreach guide ready' : 'Outreach guide ready',
-        plan.summary,
-      );
-      setNotice('AI guide updated below with exact pages to click and who to reach out to.');
+      record(plan.usedAi ? 'AI outreach guide ready' : 'Outreach guide ready', plan.summary);
+      setNotice('AI Click Guide updated on the right.');
     });
 
   const autoScanChrome = () =>
-    run('Planning search with AI & scanning Chrome tabs…', async () => {
+    run('Planning search with AI & scanning LinkedIn + RocketReach…', async () => {
       if (!userId) throw new Error('Sign in first.');
       setScanPausedForAuth(false);
-
-      // Step 1: Ask AI Brain for optimal hiring & referral keywords for this role before opening Chrome tabs!
       const prePlan = await requestAiPlan({ candidates: companyCandidates, people: scannedPeople });
       const hiringQuery = prePlan?.hiringKeywords?.slice(0, 3).join(' OR ');
       const referralQuery = prePlan?.referralKeywords?.slice(0, 2).join(' ');
-
       const activeLinkedin = posting.companyLinkedin || enrichment?.companyLinkedin || prePlan?.companyLinkedin;
       const activeWebsite = posting.companyWebsite || enrichment?.websiteUrl;
       const activeDomain = companyDomain.trim() || posting.companyDomain || enrichment?.domain;
+
       const result = await scanCareerContactsViaExtension(userId, posting.company, posting.role, {
         companyLinkedin: activeLinkedin,
         companyWebsite: activeWebsite,
@@ -750,18 +1208,11 @@ function ApplicationOutreach() {
         );
       }
 
-      // Step 2: Feed real scanned company candidates + people back to AI Brain for exact Click Map & Who-to-Message advice!
-      const postPlan = await requestAiPlan({
+      await requestAiPlan({
         companyLinkedin: result.companyLinkedin || posting.companyLinkedin,
         candidates: result.companyCandidates ?? [],
         people: result.scannedPeople ?? [],
       });
-      if (postPlan) {
-        record(
-          postPlan.usedAi ? 'AI outreach decision ready' : 'Outreach decision ready',
-          postPlan.summary,
-        );
-      }
 
       if (result.contacts.length) {
         setContacts(result.contacts);
@@ -769,7 +1220,6 @@ function ApplicationOutreach() {
         setAltReferrals(result.alternateReferralContacts);
         setDraftSnapshots({});
         setSentOverrides({});
-        // Enrich ALL scanned CEO/CTO/HR/Technical HR/Hiring Manager/Referral contacts (up to 30) in one batched run!
         const allScanned = [
           ...result.contacts,
           ...result.alternateHiringContacts,
@@ -784,8 +1234,8 @@ function ApplicationOutreach() {
         const rCount = result.contacts.filter((c) => c.track === 'REFERRAL').length;
         setNotice(
           result.pausedForAuth
-            ? `Found ${hCount} hiring & ${rCount} referral contacts so far. Complete sign-in/verification in the open tab, then scan again.`
-            : `Shortlisted ${hCount} hiring & ${rCount} referral contacts and checked their work emails!`,
+            ? `Found ${hCount} hiring & ${rCount} referral contacts. Complete sign-in/verification in the open tab, then resume.`
+            : `Shortlisted ${hCount} hiring (CEO/CTO/HM/HR) & ${rCount} referral contacts and checked their work emails.`,
         );
       } else if (result.pausedForAuth) {
         setNotice('Sign in or complete the verification check in the open Chrome tab, then click Resume Auto-scan.');
@@ -795,7 +1245,7 @@ function ApplicationOutreach() {
           domainOverride: result.companyDomain,
           websiteOverride: result.companyWebsite,
         });
-        setNotice('Check the AI Guide & Company inboxes below — pick the exact company page or add discovered founders.');
+        setNotice('Pick the exact company LinkedIn page on the right or click Grab RR on any leadership slot.');
       }
     });
 
@@ -821,8 +1271,8 @@ function ApplicationOutreach() {
       }
       setNotice(
         result.contacts.length
-          ? 'Review the shortlist below. Look up work emails only for contacts you want to email.'
-          : 'No matching contacts were found. Try Auto-scan Chrome tabs or add someone manually.',
+          ? 'Review the leadership slots & drafts below.'
+          : 'No matching contacts were found. Try Auto-Scan Chrome or add someone manually.',
       );
       record(
         'RocketReach API complete',
@@ -835,7 +1285,7 @@ function ApplicationOutreach() {
     run('Opening contact searches in Chrome…', async () => {
       if (!userId) return;
       const { opened } = await openOutreachContactSearches(userId, posting.company, posting.role);
-      if (!opened) throw new Error('Chrome could not open the search tabs. Use the individual search links below.');
+      if (!opened) throw new Error('Chrome could not open the search tabs. Use the individual links instead.');
       setNotice(`Opened ${opened} contact search ${opened === 1 ? 'tab' : 'tabs'}.`);
       record('Chrome searches opened', `${opened} search ${opened === 1 ? 'tab' : 'tabs'} for ${posting.company}.`);
     });
@@ -853,13 +1303,13 @@ function ApplicationOutreach() {
       contacts.some(
         (item) =>
           (email && item.workEmail?.toLowerCase() === email) ||
-          (item.name.toLowerCase() === name.toLowerCase() && item.title.toLowerCase() === title.toLowerCase()),
+          (normName(item.name) === normName(name) && normName(item.title) === normName(title)),
       )
     ) {
       setError('This contact is already in the shortlist.');
       return;
     }
-    const max = manual.track === 'HIRING' ? 4 : 2; // Up to 4 hiring (CEO/CTO/Tech HR/HR/Hiring Manager) + 2 referral contacts.
+    const max = manual.track === 'HIRING' ? 4 : 2;
     if (contacts.filter((item) => item.track === manual.track).length >= max) {
       setError(`Remove one ${manual.track === 'HIRING' ? 'hiring' : 'referral'} contact before adding another (max ${max}).`);
       return;
@@ -894,7 +1344,7 @@ function ApplicationOutreach() {
       [field]: value,
       ...(field === 'company' ? { companyLinkedin: undefined, companyWebsite: undefined, companyDomain: undefined } : {}),
     }));
-    if (field === 'description') setDescriptionRevision((revision) => revision + 1);
+    if (field === 'description') setDescriptionRevision((r) => r + 1);
     else {
       if (field === 'company') {
         enrichSeqRef.current += 1;
@@ -905,6 +1355,7 @@ function ApplicationOutreach() {
       setContacts([]);
       setAlternates([]);
       setAltReferrals([]);
+      setScannedPeople([]);
       setChromeSteps([]);
       setDraftSnapshots({});
       setSentOverrides({});
@@ -915,16 +1366,147 @@ function ApplicationOutreach() {
     const pool = track === 'HIRING' ? alternates : altReferrals;
     const replacement = pool.find((c) => c.id === id);
     if (!replacement) return;
-    const group = contacts.filter((c) => c.track === track);
-    const others = contacts.filter((c) => c.track !== track);
-    const trackMax = track === 'HIRING' ? 4 : 2;
-    const evicted = group.length >= trackMax ? group[group.length - 1] : undefined;
-    const kept = evicted ? group.slice(0, -1) : group;
-    setContacts(track === 'HIRING' ? [...kept, replacement, ...others] : [...others, ...kept, replacement]);
-    const nextPool = [...pool.filter((c) => c.id !== id), ...(evicted ? [evicted] : [])];
-    if (track === 'HIRING') setAlternates(nextPool);
-    else setAltReferrals(nextPool);
+    addPersonToDrafts({ ...replacement, track });
   };
+
+  // Deduplicated directory of every contact discovered (for Emails panel & LinkedIn panel)
+  const unifiedPeople = useMemo<UnifiedPersonRow[]>(() => {
+    const map = new Map<string, UnifiedPersonRow>();
+    const upsert = (row: UnifiedPersonRow) => {
+      const existing = map.get(row.key);
+      if (!existing) {
+        map.set(row.key, row);
+        return;
+      }
+      const preferNewEmail =
+        row.workEmail &&
+        (!existing.workEmail ||
+          ((row.emailStatus === 'verified' || row.emailStatus === 'published') &&
+            existing.emailStatus !== 'verified' &&
+            existing.emailStatus !== 'published'));
+      map.set(row.key, {
+        ...existing,
+        id: existing.inDrafts ? existing.id : row.inDrafts ? row.id : existing.id || row.id,
+        title: existing.title.length >= row.title.length ? existing.title : row.title,
+        workEmail: preferNewEmail ? row.workEmail : existing.workEmail || row.workEmail,
+        emailStatus: preferNewEmail ? row.emailStatus : existing.emailStatus || row.emailStatus,
+        emailEvidence: preferNewEmail ? row.emailEvidence : existing.emailEvidence || row.emailEvidence,
+        emailAlternates: existing.emailAlternates?.length ? existing.emailAlternates : row.emailAlternates,
+        linkedinUrl: existing.linkedinUrl || row.linkedinUrl,
+        reason: existing.reason || row.reason,
+        source: existing.source || row.source,
+        inDrafts: existing.inDrafts || row.inDrafts,
+        isFounder: existing.isFounder || row.isFounder,
+      });
+    };
+
+    for (const c of contacts) {
+      if (isInboxContact(c)) continue;
+      upsert({
+        key: normName(c.name),
+        id: c.id,
+        name: c.name,
+        title: c.title,
+        track: c.track,
+        workEmail: draftSnapshots[c.id]?.address || c.workEmail,
+        emailStatus: c.emailStatus,
+        emailEvidence: c.emailEvidence,
+        emailAlternates: c.emailAlternates,
+        linkedinUrl: c.linkedinUrl,
+        reason: c.reason,
+        source: c.source,
+        inDrafts: true,
+      });
+    }
+    for (const c of alternates) {
+      if (isInboxContact(c)) continue;
+      upsert({
+        key: normName(c.name),
+        id: c.id,
+        name: c.name,
+        title: c.title,
+        track: 'HIRING',
+        workEmail: c.workEmail,
+        emailStatus: c.emailStatus,
+        emailEvidence: c.emailEvidence,
+        emailAlternates: c.emailAlternates,
+        linkedinUrl: c.linkedinUrl,
+        reason: c.reason,
+        source: c.source,
+        inDrafts: false,
+      });
+    }
+    for (const c of altReferrals) {
+      if (isInboxContact(c)) continue;
+      upsert({
+        key: normName(c.name),
+        id: c.id,
+        name: c.name,
+        title: c.title,
+        track: 'REFERRAL',
+        workEmail: c.workEmail,
+        emailStatus: c.emailStatus,
+        emailEvidence: c.emailEvidence,
+        emailAlternates: c.emailAlternates,
+        linkedinUrl: c.linkedinUrl,
+        reason: c.reason,
+        source: c.source,
+        inDrafts: false,
+      });
+    }
+    for (const f of enrichment?.publicFounders ?? []) {
+      upsert({
+        key: normName(f.name),
+        id: `founder-${f.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24)}`,
+        name: f.name,
+        title: f.title || 'Founder',
+        track: 'HIRING',
+        workEmail: f.email,
+        emailStatus: f.emailStatus,
+        emailEvidence: f.emailEvidence,
+        emailAlternates: f.emailAlternates,
+        source: 'Company website',
+        reason: 'CEO / Founder',
+        inDrafts: false,
+        isFounder: true,
+      });
+    }
+    for (const sp of scannedPeople) {
+      const isHiringGuess = matchesSlot('CEO', sp) || matchesSlot('CTO', sp) || matchesSlot('HR', sp) || matchesSlot('HM', sp);
+      upsert({
+        key: normName(sp.name),
+        name: sp.name,
+        title: sp.title,
+        track: isHiringGuess ? 'HIRING' : 'REFERRAL',
+        workEmail: sp.workEmail,
+        linkedinUrl: sp.linkedinUrl,
+        source: sp.source === 'RocketReach tab' ? 'RocketReach tab' : 'LinkedIn tab',
+        inDrafts: false,
+      });
+    }
+    return Array.from(map.values()).sort((a, b) => emailRowScore(b) - emailRowScore(a));
+  }, [contacts, alternates, altReferrals, enrichment, scannedPeople, draftSnapshots]);
+
+  const emailRows = useMemo(
+    () => unifiedPeople.filter((p) => p.workEmail || p.track === 'HIRING' || p.inDrafts),
+    [unifiedPeople],
+  );
+  const linkedInRows = useMemo(
+    () => unifiedPeople.filter((p) => Boolean(safeHref(p.linkedinUrl))),
+    [unifiedPeople],
+  );
+
+  // Guaranteed 4-Slot Leadership Checklist (CEO / CTO / Hiring Manager / HR)
+  const leadershipSlots = useMemo(
+    () =>
+      LEADERSHIP_SLOTS.map((slot) => {
+        const match = unifiedPeople
+          .filter((p) => matchesSlot(slot.key, p))
+          .sort((a, b) => emailRowScore(b) - emailRowScore(a))[0];
+        return { ...slot, match };
+      }),
+    [unifiedPeople],
+  );
 
   const readyEmails = useMemo(() => {
     if (!gmail.data?.connected || !gmail.data.email) return [];
@@ -972,7 +1554,7 @@ function ApplicationOutreach() {
         setSentOverrides((prev) => ({ ...prev, [contact.id]: snap.address.trim() }));
         record(
           contact.track === 'HIRING' ? 'Application email sent' : 'Referral email sent',
-          `${contact.name} (${snap.address.trim()})${result.attached ? ' · Resume attached' : ''}.`,
+          `${contact.name} (${snap.address.trim()})${result.attached ? ' · Resume included' : ''}.`,
         );
       } catch (err) {
         const msg = describeError(err);
@@ -990,14 +1572,107 @@ function ApplicationOutreach() {
     }
   };
 
+  /** Sends a single clean summary report (Links + Leadership Slots + Verified Emails + LinkedIn Profiles) to the user's connected Gmail. */
+  const sendSummaryToMe = async () => {
+    if (!gmail.data?.connected || !gmail.data.email || !confirmed || sendingSummary) return;
+    setSendingSummary(true);
+    setError('');
+    try {
+      const lines: string[] = [
+        `JobSpirit Career Outreach Summary`,
+        `Company: ${posting.company}`,
+        `Role: ${posting.role}`,
+        posting.url ? `Posting URL: ${posting.url}` : '',
+        companyWebsiteUrl ? `Website: ${companyWebsiteUrl}` : '',
+        enrichment?.domain ? `Domain: ${enrichment.domain}${enrichment.pattern ? ` (Pattern: ${enrichment.pattern})` : ''}` : '',
+        companyLinkedinUrl ? `Company LinkedIn: ${companyLinkedinUrl}` : '',
+        companyPeopleUrl ? `LinkedIn People: ${companyPeopleUrl}` : '',
+        '',
+        'REQUIRED LEADERSHIP CONTACTS (CEO / CTO / Hiring Manager / HR)',
+        '----------------------------------------------------------------',
+      ].filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''));
+
+      for (const slot of leadershipSlots) {
+        if (slot.match) {
+          lines.push(
+            `- ${slot.label}: ${slot.match.name} (${slot.match.title})` +
+              (slot.match.workEmail ? ` | Email: ${slot.match.workEmail}${slot.match.emailStatus ? ` [${slot.match.emailStatus}]` : ''}` : ' | Email: pending') +
+              (slot.match.linkedinUrl ? ` | LinkedIn: ${slot.match.linkedinUrl}` : ''),
+          );
+        } else {
+          lines.push(`- ${slot.label}: Not found yet | Search: ${linkedInSearch('people', slot.liQuery(posting.company, posting.role))}`);
+        }
+      }
+
+      const referrals = unifiedPeople.filter((p) => p.track === 'REFERRAL');
+      if (referrals.length) {
+        lines.push('', 'REFERRAL PEERS', '--------------');
+        for (const p of referrals.slice(0, 8)) {
+          lines.push(
+            `- ${p.name} (${p.title})` +
+              (p.workEmail ? ` | Email: ${p.workEmail}${p.emailStatus ? ` [${p.emailStatus}]` : ''}` : '') +
+              (p.linkedinUrl ? ` | LinkedIn: ${p.linkedinUrl}` : ''),
+          );
+        }
+      }
+
+      if (enrichment?.companyInboxes?.length) {
+        lines.push('', 'COMPANY INBOXES', '---------------');
+        for (const inbox of enrichment.companyInboxes) {
+          lines.push(`- ${inbox.email} (${inbox.label}) [${inbox.status}]`);
+        }
+      }
+
+      const allEmailList = Array.from(
+        new Set(
+          [
+            ...unifiedPeople.map((p) => p.workEmail),
+            ...Object.values(rrEmailsByPerson).flat().map((e) => e.email),
+            ...(enrichment?.companyInboxes.map((i) => i.email) ?? []),
+          ].filter((e): e is string => Boolean(e && emailValid(e))),
+        ),
+      );
+      if (allEmailList.length) {
+        lines.push('', 'ALL DISCOVERED EMAILS (COPY-PASTE READY)', '----------------------------------------', allEmailList.join(', '));
+      }
+
+      if (linkedInRows.length) {
+        lines.push('', 'LINKEDIN PROFILES', '-----------------');
+        for (const p of linkedInRows.slice(0, 15)) {
+          lines.push(`- ${p.name} (${slotBadgeLabel(p)}): ${p.linkedinUrl}`);
+        }
+      }
+
+      const rawSubject = `Career Outreach Summary: ${posting.company} - ${posting.role}`.replace(/\{\{|\}\}/g, '').slice(0, 190);
+      const rawBody = lines.join('\n').replace(/\{\{|\}\}/g, '').slice(0, 7900);
+
+      await apiFetch('/outreach/test-send', {
+        method: 'POST',
+        body: JSON.stringify({
+          subject: rawSubject,
+          body: rawBody,
+          attachResume: false,
+          company: posting.company,
+          roleTitle: posting.role,
+        }),
+      });
+      setNotice(`Summary sent to your Gmail (${gmail.data.email}) ✓`);
+      record('Summary sent to your email', `${gmail.data.email} · ${allEmailList.length} email(s), ${linkedInRows.length} LinkedIn profile(s).`);
+    } catch (err) {
+      const msg = describeError(err);
+      setError(msg);
+      record('Summary send failed', msg, true);
+    } finally {
+      setSendingSummary(false);
+    }
+  };
+
   const copyAllDiscoveredEmails = async () => {
     const emails = Array.from(
       new Set(
         [
-          ...contacts.map((c) => c.workEmail),
-          ...alternates.map((c) => c.workEmail),
-          ...altReferrals.map((c) => c.workEmail),
-          ...(enrichment?.publicFounders.map((f) => f.email) ?? []),
+          ...unifiedPeople.map((p) => p.workEmail),
+          ...Object.values(rrEmailsByPerson).flat().map((e) => e.email),
           ...(enrichment?.companyInboxes.map((i) => i.email) ?? []),
         ]
           .filter((e): e is string => Boolean(e && emailValid(e)))
@@ -1005,7 +1680,7 @@ function ApplicationOutreach() {
       ),
     );
     if (!emails.length) {
-      setNotice('No verified or ready emails to copy yet.');
+      setNotice('No verified or found emails to copy yet.');
       return;
     }
     await navigator.clipboard?.writeText(emails.join(', '));
@@ -1018,22 +1693,16 @@ function ApplicationOutreach() {
       const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
       return `"${safe.replace(/"/g, '""')}"`;
     };
-    const rows: Array<string[]> = [['Name', 'Title', 'Track', 'Email', 'Status', 'Evidence', 'LinkedIn']];
-    const seen = new Set<string>();
-    const addRow = (name: string, title: string, track: string, email?: string, status?: string, evidence?: string, li?: string) => {
-      const k = `${name.toLowerCase()}|${(email || '').toLowerCase()}`;
-      if (seen.has(k)) return;
-      seen.add(k);
-      rows.push([name, title, track, email || '', status || '', evidence || '', li || '']);
-    };
-    for (const c of [...contacts, ...alternates, ...altReferrals]) {
-      addRow(c.name, c.title, c.track, c.workEmail, c.emailStatus, c.emailEvidence, c.linkedinUrl);
-    }
-    for (const f of enrichment?.publicFounders ?? []) {
-      addRow(f.name, f.title, 'FOUNDER', f.email, f.emailStatus, f.emailEvidence, '');
+    const rows: Array<string[]> = [['Name', 'Title', 'Slot', 'Email', 'Status', 'Evidence', 'LinkedIn']];
+    for (const p of unifiedPeople) {
+      const extras = (rrEmailsByPerson[p.key] ?? [])
+        .map((e) => e.email)
+        .filter((e) => e.toLowerCase() !== (p.workEmail || '').toLowerCase());
+      const allForRow = [p.workEmail || '', ...extras].filter(Boolean).join('; ');
+      rows.push([p.name, p.title, slotBadgeLabel(p), allForRow, p.emailStatus || '', p.emailEvidence || '', p.linkedinUrl || '']);
     }
     for (const i of enrichment?.companyInboxes ?? []) {
-      addRow(`${posting.company} ${i.label}`, i.label, 'INBOX', i.email, i.status, i.sourceUrl || '', '');
+      rows.push([`${posting.company} ${i.label}`, i.label, 'INBOX', i.email, i.status, i.sourceUrl || '', '']);
     }
     const csv = rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
@@ -1043,45 +1712,64 @@ function ApplicationOutreach() {
     a.download = `${(posting.company || 'company').toLowerCase().replace(/[^a-z0-9]+/g, '-')}-outreach.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    setNotice(`Exported ${rows.length - 1} contacts/inboxes to CSV.`);
+    setNotice(`Exported ${rows.length - 1} rows to CSV.`);
   };
 
   const hiringCount = contacts.filter((c) => c.track === 'HIRING').length;
   const referralCount = contacts.filter((c) => c.track === 'REFERRAL').length;
-  const emailReadyCount = contacts.filter((c) => {
-    const addr = draftSnapshots[c.id]?.address ?? c.workEmail ?? '';
-    return emailValid(addr);
-  }).length;
+  const emailReadyCount = contacts.filter((c) => emailValid(draftSnapshots[c.id]?.address ?? c.workEmail ?? '')).length;
+  const totalDiscoveredEmails = useMemo(() => {
+    return new Set(
+      [
+        ...unifiedPeople.map((p) => p.workEmail),
+        ...Object.values(rrEmailsByPerson).flat().map((e) => e.email),
+        ...(enrichment?.companyInboxes.map((i) => i.email) ?? []),
+      ]
+        .filter((e): e is string => Boolean(e && emailValid(e)))
+        .map((e) => e.toLowerCase()),
+    ).size;
+  }, [unifiedPeople, rrEmailsByPerson, enrichment]);
 
   return (
-    <div className="mx-auto max-w-6xl space-y-5">
-      <header className="rounded-xl border border-border bg-card px-5 py-6 sm:px-7">
-        <div className="flex items-start gap-3">
-          <span className="mt-0.5 rounded-lg bg-primary/10 p-2 text-primary">
-            <FileSearch className="h-5 w-5" aria-hidden="true" />
-          </span>
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Career Outreach</h1>
-            <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
-              Paste a startup career page or job apply link. JobSpirit extracts the company &amp; role, scans your logged-in LinkedIn &amp; RocketReach tabs for HR/CTO/CEO + 2 closest referral contacts, drafts tailored role-wise emails &amp; LinkedIn messages, and lets you send every email &amp; type every LinkedIn note with review.
-            </p>
+    <div className="mx-auto max-w-7xl space-y-5 pb-10">
+      {/* ── Top Header: URL Input + Company Pills + 1-Click Actions ─────────────────────────── */}
+      <header className="rounded-2xl border border-border bg-card p-5 shadow-sm sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <span className="mt-0.5 rounded-xl bg-primary/10 p-2.5 text-primary">
+              <FileSearch className="h-5 w-5" aria-hidden="true" />
+            </span>
+            <div>
+              <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">Career Outreach</h1>
+              <p className="mt-0.5 max-w-2xl text-sm text-muted-foreground">
+                Paste a job link to find CEO / Founder, CTO, Hiring Manager, HR &amp; referrals with verified emails on the left and LinkedIn profiles on the right.
+              </p>
+            </div>
           </div>
+          <Button
+            type="button"
+            size="sm"
+            variant={showActivity ? 'secondary' : 'outline'}
+            onClick={() => setShowActivity((v) => !v)}
+          >
+            <ListChecks className="h-3.5 w-3.5" aria-hidden="true" />
+            Activity{activity.length ? ` (${activity.length})` : ''}
+          </Button>
         </div>
+
         <form
-          className="mt-5 max-w-3xl"
+          className="mt-4"
           onSubmit={(e) => {
             e.preventDefault();
             void loadCareerPage();
           }}
         >
-          <label htmlFor="career-page-url" className="text-sm font-medium">
-            Career page or job link
-          </label>
-          <div className="mt-2 flex flex-col gap-2 sm:flex-row">
+          <div className="flex flex-col gap-2 sm:flex-row">
             <Input
               id="career-page-url"
               type="url"
-              className="min-w-0 flex-1"
+              aria-label="Career page or job link"
+              className="h-11 min-w-0 flex-1"
               value={careerUrl}
               disabled={Boolean(busy) || batchSending}
               maxLength={2000}
@@ -1089,745 +1777,1034 @@ function ApplicationOutreach() {
               placeholder="https://apply.workable.com/company/j/... or https://company.com/careers"
               required
             />
-            <Button type="submit" className="shrink-0" disabled={Boolean(busy) || batchSending || !careerUrl.trim()}>
-              Start career outreach <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            <Button type="submit" className="h-11 shrink-0 px-5" disabled={Boolean(busy) || batchSending || !careerUrl.trim()}>
+              {busy.startsWith('Scanning') ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : null}
+              Scan Job &amp; Find Contacts
+              <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </Button>
           </div>
         </form>
-      </header>
 
-      <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_19rem]">
-        <aside className="xl:order-2">
-          <CareerRunActivity events={activity} busy={busy || (batchSending ? 'Sending reviewed emails…' : '')} />
-        </aside>
-
-        <div className="min-w-0 space-y-5 xl:order-1">
-          {error && (
-            <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive">
-              {error}
-            </p>
-          )}
-
-          {hasScanned && (
-            <Card className="space-y-4 p-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <h2 className="font-semibold">1. Company and role</h2>
-                  {posting.company && (
-                    <p className="mt-1 text-sm text-muted-foreground">
-                      {posting.company}
-                      {posting.role ? ` · ${posting.role}` : ''}
-                    </p>
-                  )}
-                </div>
+        {/* Company banner + clickable link pills + role dropdown */}
+        {hasScanned && (
+          <div className="mt-4 space-y-3 border-t border-border pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-semibold">
+                  {posting.company || 'Company needed'}
+                  {posting.role ? <span className="font-normal text-muted-foreground"> · {posting.role}</span> : null}
+                </h2>
                 {scan?.roles.length ? (
                   <Badge tone="blue">
-                    {scan.roles.length} {scan.roles.length === 1 ? 'role' : 'roles'} found
+                    {scan.roles.length} {scan.roles.length === 1 ? 'role' : 'roles'}
                   </Badge>
                 ) : null}
+                {enrichment?.domain && <Badge tone="neutral">{enrichment.domain}</Badge>}
               </div>
-              {scan?.roles.length ? (
-                <label className="block space-y-1 text-sm">
-                  Role to pursue
-                  <select
-                    className={select}
-                    value={roleIndex ?? ''}
-                    disabled={Boolean(busy)}
-                    onChange={(e) => {
-                      if (e.target.value !== '') chooseRole(Number(e.target.value));
-                    }}
-                  >
-                    <option value="" disabled>
-                      Choose a role
+              {scan && scan.roles.length > 1 && (
+                <select
+                  aria-label="Role to pursue"
+                  className="h-9 max-w-xs rounded-lg border border-border bg-background px-2.5 text-xs"
+                  value={roleIndex ?? ''}
+                  disabled={Boolean(busy)}
+                  onChange={(e) => {
+                    if (e.target.value !== '') chooseRole(Number(e.target.value));
+                  }}
+                >
+                  <option value="" disabled>
+                    Choose a role
+                  </option>
+                  {scan.roles.map((role, index) => (
+                    <option key={`${role.url}:${index}`} value={index}>
+                      {role.role}
+                      {role.company && role.company !== posting.company ? ` · ${role.company}` : ''}
                     </option>
-                    {scan.roles.map((role, index) => (
-                      <option key={`${role.url}:${index}`} value={index}>
-                        {role.role}
-                        {role.company && role.company !== posting.company ? ` · ${role.company}` : ''}
+                  ))}
+                </select>
+              )}
+            </div>
+
+            {confirmed && (
+              <div className="flex flex-wrap items-center gap-2">
+                {safeHref(posting.url) && (
+                  <a className={pillLinkClass} href={safeHref(posting.url)} target="_blank" rel="noreferrer">
+                    Open posting <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                )}
+                {companyWebsiteUrl && (
+                  <a className={pillLinkClass} href={companyWebsiteUrl} target="_blank" rel="noreferrer">
+                    <Globe className="h-3 w-3 text-primary" aria-hidden="true" />
+                    Website{companyDomain ? ` (${companyDomain})` : ''} <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                )}
+                <a
+                  className={pillLinkClass}
+                  href={companyLinkedinUrl || linkedInSearch('companies', posting.company)}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <Linkedin className="h-3 w-3 text-[#0A66C2]" aria-hidden="true" />
+                  {companyLinkedinUrl ? 'LinkedIn Page ✓' : 'Find LinkedIn Page'} <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+                {companyPeopleUrl && (
+                  <a className={pillLinkClass} href={companyPeopleUrl} target="_blank" rel="noreferrer">
+                    <Linkedin className="h-3 w-3 text-[#0A66C2]" aria-hidden="true" />
+                    LinkedIn People <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                )}
+                <a
+                  className={pillLinkClass}
+                  href={rocketReachGoogleSearch(posting.company, 'CEO')}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <Mail className="h-3 w-3 text-primary" aria-hidden="true" />
+                  RocketReach Search <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </a>
+              </div>
+            )}
+
+            <details open={!busy && (!scan || scan.source === 'manual' || (roleIndex !== null && !posting.company)) || undefined}>
+              <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+                Edit company, role, domain, candidate profile or JD
+              </summary>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <label className="block space-y-1 text-xs font-medium">
+                  Company
+                  <Input value={posting.company} maxLength={160} disabled={Boolean(busy)} onChange={(e) => editPosting('company', e.target.value)} />
+                </label>
+                <label className="block space-y-1 text-xs font-medium">
+                  Role
+                  <Input value={posting.role} maxLength={160} disabled={Boolean(busy)} onChange={(e) => editPosting('role', e.target.value)} />
+                </label>
+                <label className="block space-y-1 text-xs font-medium">
+                  Website / domain
+                  <Input
+                    value={companyDomain}
+                    maxLength={200}
+                    disabled={Boolean(busy)}
+                    placeholder="e.g. getlokalapp.com"
+                    onChange={(e) => setCompanyDomain(e.target.value)}
+                  />
+                </label>
+                <label className="block space-y-1 text-xs font-medium">
+                  Candidate profile
+                  <select className={selectClass} value={profileId} onChange={(e) => setSelectedProfile(e.target.value)}>
+                    <option value="">Choose a profile</option>
+                    {profiles.data?.map((profile) => (
+                      <option key={profile.id} value={profile.id}>
+                        {profile.fullName}
                       </option>
                     ))}
                   </select>
                 </label>
-              ) : null}
-              {confirmed && (
-                <div className="flex flex-wrap items-center gap-4">
-                  {safeHref(posting.url) && (
-                    <a className={linkStyle} href={safeHref(posting.url)} target="_blank" rel="noreferrer">
-                      Open posting <ExternalLink className="ml-1 inline h-3 w-3" aria-hidden="true" />
-                    </a>
-                  )}
-                  {safeHref(posting.companyWebsite || enrichment?.websiteUrl || (companyDomain.trim() ? `https://${companyDomain.trim().replace(/^https?:\/\//i, '')}` : '')) && (
-                    <a
-                      className={linkStyle}
-                      href={safeHref(posting.companyWebsite || enrichment?.websiteUrl || `https://${companyDomain.trim().replace(/^https?:\/\//i, '')}`)}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      Company website{companyDomain ? ` (${companyDomain})` : ''} <ExternalLink className="ml-1 inline h-3 w-3" aria-hidden="true" />
-                    </a>
-                  )}
-                  <a
-                    className={linkStyle}
-                    href={safeHref(posting.companyLinkedin || enrichment?.companyLinkedin) || linkedInSearch('companies', posting.company)}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    {posting.companyLinkedin || enrichment?.companyLinkedin ? 'Company LinkedIn page ✓' : 'Find company on LinkedIn'}
-                    <ExternalLink className="ml-1 inline h-3 w-3" aria-hidden="true" />
-                  </a>
-                  {safeHref(posting.companyLinkedin || enrichment?.companyLinkedin) && (
-                    <a
-                      className={linkStyle}
-                      href={`${safeHref(posting.companyLinkedin || enrichment?.companyLinkedin)!.replace(/\/+$/, '')}/people/`}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      LinkedIn members (People) <ExternalLink className="ml-1 inline h-3 w-3" aria-hidden="true" />
-                    </a>
-                  )}
-                </div>
-              )}
-              <details open={!busy && (!scan || scan.source === 'manual' || (roleIndex !== null && !posting.company)) || undefined}>
-                <summary className="cursor-pointer text-sm font-medium">Edit company, role or candidate profile</summary>
-                <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                  <label className="block space-y-1 text-sm">
-                    Company
-                    <Input value={posting.company} maxLength={160} disabled={Boolean(busy)} onChange={(e) => editPosting('company', e.target.value)} />
-                  </label>
-                  <label className="block space-y-1 text-sm">
-                    Role
-                    <Input value={posting.role} maxLength={160} disabled={Boolean(busy)} onChange={(e) => editPosting('role', e.target.value)} />
-                  </label>
-                  <label className="block space-y-1 text-sm">
-                    Company website / domain
-                    <Input
-                      value={companyDomain}
-                      maxLength={200}
-                      disabled={Boolean(busy)}
-                      placeholder="e.g. getlokalapp.com (auto-detected)"
-                      onChange={(e) => setCompanyDomain(e.target.value)}
-                    />
-                  </label>
-                  <label className="block space-y-1 text-sm">
-                    Candidate profile
-                    <select className={select} value={profileId} onChange={(e) => setSelectedProfile(e.target.value)}>
-                      <option value="">Choose a profile</option>
-                      {profiles.data?.map((profile) => (
-                        <option key={profile.id} value={profile.id}>
-                          {profile.fullName}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="block space-y-1 text-sm sm:col-span-2">
-                    Job description
-                    <Textarea
-                      rows={4}
-                      maxLength={10000}
-                      disabled={Boolean(busy)}
-                      value={posting.description}
-                      onChange={(e) => editPosting('description', e.target.value)}
-                      placeholder="Paste requirements from the listing if the page could not be read."
-                    />
-                  </label>
-                </div>
-              </details>
-            </Card>
-          )}
-
-          {(confirmed || browserSelection) && (
-            <Card className="space-y-4 p-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <h2 className="font-semibold">2. Find contacts (CEO / CTO / Technical HR / HR / Hiring Manager + 2 referrals)</h2>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    Automatically scans your logged-in Chrome tabs for company LinkedIn, hiring contacts, referral peers, and visible RocketReach work emails. Stops cleanly if login or verification appears.
-                  </p>
-                </div>
+                <label className="block space-y-1 text-xs font-medium sm:col-span-2 lg:col-span-4">
+                  Job description
+                  <Textarea
+                    rows={3}
+                    maxLength={10000}
+                    disabled={Boolean(busy)}
+                    value={posting.description}
+                    onChange={(e) => editPosting('description', e.target.value)}
+                    placeholder="Paste requirements from the listing if the page could not be read."
+                  />
+                </label>
               </div>
+            </details>
+          </div>
+        )}
 
-              {confirmed && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button type="button" disabled={Boolean(busy) || !userId} onClick={() => void autoScanChrome()}>
-                    {busy.startsWith('Planning search') ? (
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Sparkles className="h-4 w-4" aria-hidden="true" />
-                    )}
-                    {scanPausedForAuth ? 'Resume Auto-scan Chrome tabs' : 'Auto-scan Chrome tabs'}
-                  </Button>
-                  <Button type="button" variant="secondary" disabled={Boolean(busy)} onClick={() => void findAndVerifyEmails()}>
-                    {busy.startsWith('Discovering domain') ? (
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Mail className="h-4 w-4" aria-hidden="true" />
-                    )}
-                    Find &amp; verify emails
-                  </Button>
-                  <Button type="button" variant="outline" disabled={Boolean(busy)} onClick={() => void askAiGuide()}>
-                    AI: Where to click &amp; who to message
-                  </Button>
-                  <Button type="button" variant="secondary" disabled={Boolean(busy) || !userId} onClick={() => void openSearchTabs()}>
-                    Open search tabs only
-                  </Button>
-                </div>
+        {/* Prominent 1-Click Action Strip */}
+        {confirmed && (
+          <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border pt-4">
+            <Button type="button" disabled={Boolean(busy) || !userId} onClick={() => void autoScanChrome()}>
+              {busy.startsWith('Planning search') ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Sparkles className="h-4 w-4" aria-hidden="true" />
               )}
-
-              {enrichment && (
-                <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Mail className="h-4 w-4 text-primary" aria-hidden="true" />
-                      <h3 className="text-sm font-semibold">
-                        Email discovery {enrichment.domain ? `· ${enrichment.domain}` : ''}
-                      </h3>
-                      {enrichment.pattern && <Badge tone="blue">Pattern: {enrichment.pattern}</Badge>}
-                      {enrichment.acceptAll === false && <Badge tone="green">Non-catch-all ✓</Badge>}
-                      {enrichment.acceptAll === true && <Badge tone="amber">Catch-all</Badge>}
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      <Button type="button" size="sm" variant="outline" onClick={() => void copyAllDiscoveredEmails()}>
-                        Copy emails
-                      </Button>
-                      <Button type="button" size="sm" variant="outline" onClick={exportContactsCsv}>
-                        Export CSV
-                      </Button>
-                    </div>
-                  </div>
-                  {enrichment.domainEvidence && (
-                    <p className="text-xs text-muted-foreground">{enrichment.domainEvidence}</p>
-                  )}
-
-                  {enrichment.publicFounders.length > 0 && (
-                    <div className="space-y-1.5">
-                      <p className="text-xs font-semibold">Founders discovered from public website</p>
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        {enrichment.publicFounders.map((f) => {
-                          const badge = emailStatusMeta(f.emailStatus);
-                          return (
-                            <div
-                              key={f.name}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2 text-xs"
-                            >
-                              <div className="min-w-0">
-                                <p className="font-medium text-foreground">
-                                  {f.name} <span className="font-normal text-muted-foreground">· {f.title}</span>
-                                </p>
-                                <p className="truncate text-[11px] text-muted-foreground">
-                                  {f.email || 'No email found'}
-                                </p>
-                              </div>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                {badge && <Badge tone={badge.tone}>{badge.label}</Badge>}
-                                <Button type="button" size="sm" variant="outline" onClick={() => addFounderContact(f)}>
-                                  + Draft
-                                </Button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {enrichment.companyInboxes.length > 0 && (
-                    <div className="space-y-1.5">
-                      <p className="text-xs font-semibold">Company hiring &amp; founder inboxes</p>
-                      <div className="flex flex-wrap gap-2">
-                        {enrichment.companyInboxes.map((inbox) => {
-                          const badge = emailStatusMeta(inbox.status);
-                          return (
-                            <button
-                              key={inbox.email}
-                              type="button"
-                              onClick={() => addCompanyInboxContact(inbox)}
-                              title={`${inbox.label} — click to add to drafts`}
-                              className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-1 text-xs hover:border-primary/50"
-                            >
-                              <span className="font-medium">{inbox.email}</span>
-                              {badge && (
-                                <span
-                                  className={`text-[10px] font-medium ${
-                                    badge.tone === 'green' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
-                                  }`}
-                                >
-                                  {badge.label}
-                                </span>
-                              )}
-                              <span className="text-primary">+</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {alternates.length > 0 && (
-                    <div className="space-y-1.5">
-                      <p className="text-xs font-semibold">More scraped CEO / CTO / Technical HR / HR / Hiring Managers</p>
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        {alternates.slice(0, 12).map((alt) => {
-                          const badge = emailStatusMeta(alt.emailStatus);
-                          return (
-                            <div
-                              key={alt.id}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2 text-xs"
-                            >
-                              <div className="min-w-0">
-                                <p className="truncate font-medium text-foreground">
-                                  {alt.name} <span className="font-normal text-muted-foreground">· {alt.reason || alt.title}</span>
-                                </p>
-                                <p className="truncate text-[11px] text-muted-foreground">
-                                  {alt.workEmail || alt.title}
-                                </p>
-                              </div>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                {badge && <Badge tone={badge.tone}>{badge.label}</Badge>}
-                                <Button type="button" size="sm" variant="outline" onClick={() => swapContact('HIRING', alt.id)}>
-                                  + Draft
-                                </Button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {enrichment.notes.length > 0 && (
-                    <ul className="space-y-0.5 text-[11px] text-muted-foreground">
-                      {enrichment.notes.map((n, i) => (
-                        <li key={i}>• {n}</li>
-                      ))}
-                    </ul>
-                  )}
-                  {(enrichment.acceptAll === true || enrichment.blockedReason === 'ip_policy') && (
-                    <p className="text-[11px] text-muted-foreground">
-                      Want exact mailbox confirmation on catch-all or blocked domains? Connect a Hunter, ZeroBounce, or self-hosted Reacher key in{' '}
-                      <a href="/settings" className="font-medium text-primary underline underline-offset-2">Settings →</a>
-                    </p>
-                  )}
-                </div>
+              {scanPausedForAuth ? 'Resume Auto-Scan' : 'Auto-Scan LinkedIn + RocketReach'}
+            </Button>
+            <Button type="button" variant="secondary" disabled={Boolean(busy)} onClick={() => void findAndVerifyEmails()}>
+              {busy.startsWith('Discovering domain') ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Mail className="h-4 w-4" aria-hidden="true" />
               )}
+              Find &amp; Verify Emails
+            </Button>
+            {gmail.data?.connected ? (
+              <>
+                <Button
+                  type="button"
+                  disabled={Boolean(busy) || batchSending || readyEmails.length === 0}
+                  onClick={() => setShowBatchConfirm((v) => !v)}
+                >
+                  <Send className="h-4 w-4" aria-hidden="true" />
+                  Send All Ready ({readyEmails.length})
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={Boolean(busy) || sendingSummary}
+                  onClick={() => void sendSummaryToMe()}
+                >
+                  {sendingSummary ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Mail className="h-4 w-4" aria-hidden="true" />}
+                  Send Summary to My Email
+                </Button>
+              </>
+            ) : (
+              <Button type="button" variant="outline" disabled={Boolean(busy)} onClick={() => void connectGmailHere()}>
+                <Mail className="h-4 w-4" aria-hidden="true" />
+                Connect Gmail for 1-Click Send
+              </Button>
+            )}
+          </div>
+        )}
 
-              {aiPlan && (
-                <div className="space-y-3 rounded-lg border border-primary/30 bg-primary/5 p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Sparkles className="h-4 w-4 text-primary" aria-hidden="true" />
-                      <h3 className="text-sm font-semibold">AI Outreach Mind — Where to Click &amp; Who to Message</h3>
-                    </div>
-                    <Badge tone={aiPlan.usedAi ? 'blue' : 'neutral'}>
-                      {aiPlan.usedAi ? 'AI planned' : 'Smart guide'}
-                    </Badge>
-                  </div>
-                  <p className="text-xs text-muted-foreground">{aiPlan.summary}</p>
+        {(busy || notice) && (
+          <p role="status" className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
+            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" aria-hidden="true" /> : null}
+            <span>{busy || notice}</span>
+          </p>
+        )}
+        {error && (
+          <p role="alert" className="mt-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+            {error}
+          </p>
+        )}
+      </header>
 
-                  {companyCandidates.length > 0 && !posting.companyLinkedin && (
-                    <div className="space-y-1.5">
-                      <p className="text-xs font-semibold">Pick the right LinkedIn company page (then click Auto-scan again):</p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {companyCandidates.slice(0, 5).map((cand) => (
-                          <button
-                            key={cand.url}
-                            type="button"
-                            onClick={() => {
-                              setPosting((curr) => ({ ...curr, companyLinkedin: cand.url }));
-                              record('Company page selected', `${cand.label} (${cand.url})`);
-                              setNotice(`Selected ${cand.label}. Click "Auto-scan Chrome tabs" to scan its People tab directly.`);
-                            }}
-                            className="rounded-full border border-border bg-background px-2.5 py-1 text-xs font-medium hover:border-primary/50 hover:text-primary"
-                            title={cand.subtitle || cand.url}
-                          >
-                            {cand.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+      {/* Collapsible Activity Log Drawer */}
+      {showActivity && (
+        <CareerRunActivity events={activity} busy={busy || (batchSending ? 'Sending reviewed emails…' : '')} />
+      )}
 
+      {/* Chrome Right-Click Selection Prompt */}
+      {browserSelection && (
+        <Card className="space-y-3 border-primary/40 bg-primary/5 p-4">
+          <h3 className="text-sm font-semibold">Selected on {browserSelection.source}</h3>
+          <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words text-xs">{browserSelection.text}</p>
+          {browserSelection.workEmails.length > 1 && (
+            <select className={`${selectClass} max-w-sm`} value={browserEmail} onChange={(e) => setBrowserEmail(e.target.value)}>
+              <option value="">Choose an email</option>
+              {browserSelection.workEmails.map((email) => (
+                <option key={email}>{email}</option>
+              ))}
+            </select>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" size="sm" onClick={reviewBrowserContact}>
+              Review contact details
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={dismissBrowserContact}>
+              Dismiss
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {/* ── Required Leadership Checklist (CEO / CTO / Hiring Manager / HR) ─────────────────── */}
+      {confirmed && (
+        <section aria-label="Required leadership contacts" className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold tracking-tight text-foreground">
+              Required Leadership Contacts
+            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs text-muted-foreground">
+                {leadershipSlots.filter((s) => Boolean(s.match?.workEmail)).length}/4 with email ·{' '}
+                {leadershipSlots.filter((s) => Boolean(s.match)).length}/4 identified
+              </span>
+              {leadershipSlots.some((s) => !s.match?.workEmail || !s.match?.linkedinUrl) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2.5 text-[11px]"
+                  disabled={!userId || Boolean(grabbingKey) || Boolean(busy)}
+                  onClick={() => void grabAllMissingLeadership()}
+                >
+                  {grabbingKey ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Sparkles className="mr-1 h-3 w-3" />}
+                  Find CEO → CTO → HM → HR (Google + LI)
+                </Button>
+              )}
+            </div>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {leadershipSlots.map((slot) => {
+              const m = slot.match;
+              const badge = m ? emailStatusMeta(m.emailStatus) : null;
+              const isGrabbing = Boolean(m && grabbingKey && (grabbingKey === m.id || grabbingKey === normName(m.name)));
+              const profileHref = safeHref(m?.linkedinUrl) || linkedInSearch('people', slot.liQuery(posting.company, posting.role));
+              return (
+                <Card
+                  key={slot.key}
+                  className={`flex flex-col justify-between gap-3 p-4 ${
+                    m?.workEmail
+                      ? 'border-emerald-500/40 bg-emerald-500/[0.03]'
+                      : m
+                        ? 'border-primary/30'
+                        : 'border-dashed'
+                  }`}
+                >
                   <div className="space-y-1.5">
-                    <p className="text-xs font-semibold">Exact click plan:</p>
-                    <ol className="space-y-1.5 text-xs">
-                      {aiPlan.whereToClick.map((step) => (
-                        <li key={step.step} className="flex flex-wrap items-start justify-between gap-2 rounded-md bg-background px-3 py-2 border border-border">
-                          <div className="min-w-0">
-                            <p className="font-medium text-foreground">
-                              {step.step}. {step.label}
-                            </p>
-                            <p className="text-[11px] text-muted-foreground">{step.reason}</p>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                        {slot.label}
+                      </span>
+                      {m?.workEmail ? (
+                        <Badge tone={badge?.tone === 'amber' ? 'amber' : 'green'}>
+                          {badge ? badge.label : 'Email ✓'}
+                        </Badge>
+                      ) : m ? (
+                        <Badge tone="blue">Profile found</Badge>
+                      ) : (
+                        <Badge tone="amber">Missing</Badge>
+                      )}
+                    </div>
+                    {m ? (
+                      <>
+                        <p className="truncate text-sm font-semibold text-foreground">{m.name}</p>
+                        <p className="truncate text-xs text-muted-foreground" title={m.title}>
+                          {m.title}
+                        </p>
+                        <p className="truncate font-mono text-[11px] text-foreground/90">
+                          {m.workEmail || 'No unlocked email yet'}
+                        </p>
+                        {(rrEmailsByPerson[m.key] ?? []).filter((e) => e.email.toLowerCase() !== (m.workEmail || '').toLowerCase()).length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {(rrEmailsByPerson[m.key] ?? [])
+                              .filter((e) => e.email.toLowerCase() !== (m.workEmail || '').toLowerCase())
+                              .map((e) => (
+                                <button
+                                  key={e.email}
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard?.writeText(e.email);
+                                    setNotice(`Copied ${e.email}`);
+                                  }}
+                                  className="truncate rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground hover:border-primary/50 hover:text-foreground"
+                                  title={`Click to copy (${e.type})`}
+                                >
+                                  {e.email}
+                                </button>
+                              ))}
                           </div>
-                          {safeHref(step.url) && (
-                            <a
-                              href={safeHref(step.url)}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-primary hover:underline"
-                            >
-                              Open <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                            </a>
-                          )}
-                        </li>
-                      ))}
-                    </ol>
+                        )}
+                      </>
+                    ) : (
+                      <p className="py-2 text-xs text-muted-foreground">
+                        Run Auto-Scan or search on LinkedIn / RocketReach below.
+                      </p>
+                    )}
                   </div>
-
-                  {aiPlan.whoToContact.length > 0 && (
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <p className="text-xs font-semibold">Who to cold-message vs ask for referral:</p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <a className="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-[11px] font-medium hover:border-primary/50 hover:text-primary" href={profileHref} target="_blank" rel="noreferrer">
+                      <Linkedin className="h-3 w-3 text-[#0A66C2]" aria-hidden="true" />
+                      {m?.linkedinUrl ? 'Profile' : 'Find'}
+                    </a>
+                    {m ? (
+                      <>
+                        {m.linkedinUrl && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-8 px-2.5 text-[11px]"
+                            disabled={!userId || Boolean(grabbingKey)}
+                            onClick={() => void quickConnectOnLinkedIn({ name: m.name, title: m.title, linkedinUrl: m.linkedinUrl })}
+                          >
+                            <Send className="h-3 w-3 text-[#0A66C2]" />
+                            Connect
+                          </Button>
+                        )}
                         <Button
                           type="button"
                           size="sm"
                           variant="outline"
-                          onClick={() => {
-                            const apply = aiPlan.whoToContact.filter((w) => w.action === 'APPLY_COLD').slice(0, 4);
-                            const ref = aiPlan.whoToContact.filter((w) => w.action === 'REFERRAL').slice(0, 2);
-                            const picked: ApplicationOutreachContact[] = [
-                              ...apply.map((w, i) => ({
-                                id: `ai-hiring-${i}-${w.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 20)}`,
-                                name: w.name,
-                                title: w.title,
-                                track: 'HIRING' as const,
-                                linkedinUrl: w.linkedinUrl,
-                                workEmail: w.workEmail,
-                                source: 'LinkedIn tab' as const,
-                                reason: w.reason,
-                              })),
-                              ...ref.map((w, i) => ({
-                                id: `ai-ref-${i}-${w.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 20)}`,
-                                name: w.name,
-                                title: w.title,
-                                track: 'REFERRAL' as const,
-                                linkedinUrl: w.linkedinUrl,
-                                workEmail: w.workEmail,
-                                source: 'LinkedIn tab' as const,
-                                reason: w.reason,
-                              })),
-                            ];
-                            if (picked.length) {
-                              setContacts(picked);
-                              setDraftSnapshots({});
-                              setSentOverrides({});
-                              setNotice(`Loaded ${picked.length} AI-recommended contacts into personalized drafts below.`);
-                            }
-                          }}
+                          className="h-8 px-2.5 text-[11px]"
+                          disabled={!userId || Boolean(grabbingKey)}
+                          onClick={() =>
+                            void grabEmailFromRocketReach({
+                              name: m.name,
+                              title: m.title,
+                              track: 'HIRING',
+                              id: m.id,
+                              linkedinUrl: m.linkedinUrl,
+                            })
+                          }
                         >
-                          Use AI picks in drafts
+                          {isGrabbing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Mail className="h-3 w-3" />}
+                          Grab RR
                         </Button>
-                      </div>
-                      <ul className="space-y-1.5 text-xs">
-                        {aiPlan.whoToContact.slice(0, 8).map((d, idx) => (
-                          <li
-                            key={`${d.name}-${idx}`}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-1.5"
+                        {!m.inDrafts && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            className="h-8 px-2.5 text-[11px]"
+                            onClick={() =>
+                              addPersonToDrafts({
+                                ...m,
+                                track: 'HIRING',
+                                reason: slot.label,
+                              })
+                            }
                           >
-                            <div className="min-w-0">
-                              <span className="font-medium text-foreground">{d.name}</span>{' '}
-                              <span className="text-muted-foreground">· {d.title}</span>
-                              <p className="text-[11px] text-muted-foreground">{d.reason}</p>
-                            </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <Badge tone={d.action === 'APPLY_COLD' ? 'blue' : d.action === 'REFERRAL' ? 'green' : 'neutral'}>
-                                {d.action === 'APPLY_COLD' ? 'Cold apply' : d.action === 'REFERRAL' ? 'Referral' : 'Skip'}
-                              </Badge>
-                              {d.channel !== 'NONE' && (
-                                <Badge tone="amber">
-                                  {d.channel === 'EMAIL_AND_LINKEDIN'
-                                    ? 'Email + LinkedIn'
-                                    : d.channel === 'LINKEDIN_DM'
-                                      ? 'DM'
-                                      : 'Connect note'}
-                                </Badge>
-                              )}
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {chromeSteps.length > 0 && (
-                <div className="grid gap-2 sm:grid-cols-2">
-                  {chromeSteps.map((s) => (
-                    <div
-                      key={s.step}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <p className="truncate font-medium">{s.label}</p>
-                        {s.message && <p className="truncate text-[11px] text-muted-foreground">{s.message}</p>}
-                      </div>
-                      <Badge
-                        tone={
-                          s.state === 'DONE'
-                            ? 'green'
-                            : s.state === 'FAILED'
-                              ? 'red'
-                              : s.state === 'NEEDS_LOGIN' || s.state === 'NEEDS_VERIFICATION'
-                                ? 'amber'
-                                : 'neutral'
-                        }
-                        className="shrink-0"
-                      >
-                        {s.state === 'DONE' ? `${s.found} found` : s.state.replace('_', ' ').toLowerCase()}
-                      </Badge>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div className="flex flex-wrap gap-3 text-xs">
-                <a className={linkStyle} href="https://rocketreach.co/" target="_blank" rel="noreferrer">
-                  Open RocketReach
-                </a>
-                {confirmed &&
-                  applicationContactSearches(posting.company, posting.role).map((search) => (
-                    <a key={search.url} className={linkStyle} href={search.url} target="_blank" rel="noreferrer">
-                      {search.label}
-                    </a>
-                  ))}
-              </div>
-              <p className="text-xs text-muted-foreground">
-                Tip: Highlight any single contact in Chrome → right-click → <strong>JobSpirit: Review selected contact</strong>.
-              </p>
-
-              {browserSelection && (
-                <div className="space-y-3 rounded-lg border border-primary/30 bg-primary/5 p-3">
-                  <h3 className="text-sm font-medium">Selected on {browserSelection.source}</h3>
-                  <p className="max-h-32 overflow-y-auto whitespace-pre-wrap break-words text-sm">{browserSelection.text}</p>
-                  {browserSelection.workEmails.length > 1 && (
-                    <label className="block max-w-sm space-y-1 text-sm">
-                      Work email from selection
-                      <select className={select} value={browserEmail} onChange={(e) => setBrowserEmail(e.target.value)}>
-                        <option value="">Choose an email</option>
-                        {browserSelection.workEmails.map((email) => (
-                          <option key={email}>{email}</option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-                  <div className="flex flex-wrap gap-2">
-                    <Button type="button" size="sm" onClick={reviewBrowserContact}>
-                      Review contact details
-                    </Button>
-                    <Button type="button" size="sm" variant="ghost" onClick={dismissBrowserContact}>
-                      Dismiss
-                    </Button>
+                            + Draft
+                          </Button>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-8 px-2.5 text-[11px]"
+                          disabled={!userId || Boolean(grabbingKey)}
+                          onClick={() =>
+                            void grabEmailFromRocketReach({
+                              roleQuery: slot.rrQuery,
+                              slotLabel: slot.label,
+                              track: 'HIRING',
+                              useGoogleLinkedInFirst: true,
+                            })
+                          }
+                        >
+                          {grabbingKey === `slot:${slot.rrQuery}` ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3 w-3" />
+                          )}
+                          Find LI + Email
+                        </Button>
+                        <a
+                          className="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-background px-2.5 text-[11px] font-medium hover:border-primary/50 hover:text-primary"
+                          href={rocketReachGoogleSearch(posting.company, slot.rrQuery)}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          Search <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                        </a>
+                      </>
+                    )}
                   </div>
-                </div>
-              )}
+                </Card>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
-              <details>
-                <summary className="cursor-pointer text-sm font-medium">RocketReach API lookup · optional</summary>
-                <div className="mt-3 flex flex-wrap items-end gap-2">
-                  <label className="min-w-56 flex-1 space-y-1 text-sm">
-                    RocketReach API key
-                    <Input
-                      type="password"
-                      value={key}
-                      maxLength={256}
-                      autoComplete="off"
-                      disabled={Boolean(busy)}
-                      onChange={(e) => setKey(e.target.value)}
-                    />
-                  </label>
-                  <Button type="button" disabled={Boolean(busy) || !confirmed || !key.trim()} onClick={() => void findContactsApi()}>
-                    Find via API
-                  </Button>
+      {/* ── Clean 2-Column Split: LEFT = Emails & Verification | RIGHT = LinkedIn & Click Map ── */}
+      {confirmed && (
+        <div className="grid items-start gap-5 lg:grid-cols-2">
+          {/* LEFT: Emails & Verification */}
+          <Card className="space-y-4 p-5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-2 text-base font-semibold">
+                  <Mail className="h-4 w-4 text-primary" aria-hidden="true" />
+                  Emails &amp; Verification
+                  <Badge tone={totalDiscoveredEmails > 0 ? 'green' : 'neutral'}>{totalDiscoveredEmails}</Badge>
+                </h2>
+                <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                  {enrichment?.pattern && <Badge tone="blue">Pattern: {enrichment.pattern}</Badge>}
+                  {enrichment?.acceptAll === false && <Badge tone="green">Non-catch-all ✓</Badge>}
+                  {enrichment?.acceptAll === true && <Badge tone="amber">Catch-all</Badge>}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <Button type="button" size="sm" variant="outline" onClick={() => void copyAllDiscoveredEmails()}>
+                  <ClipboardCopy className="h-3.5 w-3.5" aria-hidden="true" />
+                  Copy
+                </Button>
+                <Button type="button" size="sm" variant="outline" onClick={exportContactsCsv}>
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  CSV
+                </Button>
+              </div>
+            </div>
+
+            {emailRows.length > 0 ? (
+              <div className="max-h-[26rem] space-y-2 overflow-y-auto pr-1">
+                {emailRows.map((p) => {
+                  const badge = emailStatusMeta(p.emailStatus);
+                  const isGrabbing = Boolean(grabbingKey && (grabbingKey === p.id || grabbingKey === normName(p.name)));
+                  return (
+                    <div
+                      key={p.key}
+                      className="flex flex-col gap-2 rounded-lg border border-border bg-background p-3 text-xs sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-foreground">{p.name}</span>
+                          <Badge tone={p.track === 'HIRING' ? 'blue' : 'neutral'}>{slotBadgeLabel(p)}</Badge>
+                          {badge && <Badge tone={badge.tone}>{badge.label}</Badge>}
+                        </div>
+                        <p className="truncate text-[11px] text-muted-foreground">{p.title}</p>
+                        <p className={`truncate font-mono text-[11px] ${p.workEmail ? 'text-foreground' : 'text-muted-foreground italic'}`}>
+                          {p.workEmail || 'No email found — click Grab RR'}
+                        </p>
+                        {(rrEmailsByPerson[p.key] ?? []).filter((e) => e.email.toLowerCase() !== (p.workEmail || '').toLowerCase()).length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {(rrEmailsByPerson[p.key] ?? [])
+                              .filter((e) => e.email.toLowerCase() !== (p.workEmail || '').toLowerCase())
+                              .map((e) => (
+                                <button
+                                  key={e.email}
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard?.writeText(e.email);
+                                    setNotice(`Copied ${e.email}`);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] hover:border-primary/50"
+                                  title={`Click to copy (${e.type})`}
+                                >
+                                  <span>{e.email}</span>
+                                  <span className="font-sans text-[9px] uppercase text-muted-foreground">{e.type}</span>
+                                </button>
+                              ))}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-[11px]"
+                          disabled={!userId || Boolean(grabbingKey)}
+                          onClick={() =>
+                            void grabEmailFromRocketReach({
+                              name: p.name,
+                              title: p.title,
+                              track: p.track,
+                              id: p.id,
+                              linkedinUrl: p.linkedinUrl,
+                            })
+                          }
+                        >
+                          {isGrabbing ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Grab RR'}
+                        </Button>
+                        {p.workEmail && emailValid(p.workEmail) && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 px-2 text-[11px]"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(p.workEmail!);
+                              setNotice(`Copied ${p.workEmail}`);
+                            }}
+                          >
+                            Copy
+                          </Button>
+                        )}
+                        {!p.inDrafts && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            className="h-7 px-2 text-[11px]"
+                            onClick={() => (p.isFounder ? addFounderContact({ name: p.name, title: p.title, email: p.workEmail, emailStatus: p.emailStatus, emailEvidence: p.emailEvidence, emailAlternates: p.emailAlternates, emailConfidence: 0 }) : addPersonToDrafts(p))}
+                          >
+                            + Draft
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground">
+                No contacts loaded yet. Click <strong>Auto-Scan LinkedIn + RocketReach</strong> or <strong>Find &amp; Verify Emails</strong> above.
+              </p>
+            )}
+
+            {enrichment?.companyInboxes && enrichment.companyInboxes.length > 0 && (
+              <div className="space-y-1.5 border-t border-border pt-3">
+                <p className="text-xs font-semibold text-foreground">Company hiring &amp; founder inboxes</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {enrichment.companyInboxes.map((inbox) => {
+                    const badge = emailStatusMeta(inbox.status);
+                    return (
+                      <button
+                        key={inbox.email}
+                        type="button"
+                        onClick={() => addCompanyInboxContact(inbox)}
+                        title={`${inbox.label} — click to add to drafts`}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/40 px-2.5 py-1 font-mono text-[11px] hover:border-primary/50"
+                      >
+                        <span className="font-medium">{inbox.email}</span>
+                        {badge && (
+                          <span className={badge.tone === 'green' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                            {badge.label}
+                          </span>
+                        )}
+                        <span className="font-sans text-primary">+</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {enrichment?.notes && enrichment.notes.length > 0 && (
+              <ul className="space-y-0.5 text-[11px] text-muted-foreground">
+                {enrichment.notes.map((n, i) => (
+                  <li key={i}>• {n}</li>
+                ))}
+              </ul>
+            )}
+            {(enrichment?.acceptAll === true || enrichment?.blockedReason === 'ip_policy') && (
+              <p className="text-[11px] text-muted-foreground">
+                Catch-all or blocked domain? Connect Hunter / ZeroBounce / Reacher in{' '}
+                <a href="/settings" className="font-medium text-primary underline underline-offset-2">
+                  Settings →
+                </a>
+              </p>
+            )}
+          </Card>
+
+          {/* RIGHT: LinkedIn Profiles & Click Map */}
+          <Card className="space-y-4 p-5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-2 text-base font-semibold">
+                  <Linkedin className="h-4 w-4 text-[#0A66C2]" aria-hidden="true" />
+                  LinkedIn Profiles &amp; Click Map
+                  <Badge tone={linkedInRows.length > 0 ? 'blue' : 'neutral'}>{linkedInRows.length}</Badge>
+                </h2>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Open profiles directly, add to drafts, or run quick role searches in Chrome.
+                </p>
+              </div>
+              <Button type="button" size="sm" variant="outline" disabled={Boolean(busy)} onClick={() => void askAiGuide()}>
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                AI Guide
+              </Button>
+            </div>
+
+            {/* Quick Role Search Links */}
+            <div className="flex flex-wrap gap-1.5">
+              {LEADERSHIP_SLOTS.map((s) => (
+                <a
+                  key={s.key}
+                  href={linkedInSearch('people', s.liQuery(posting.company, posting.role))}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 px-2.5 py-1 text-[11px] font-medium hover:border-primary/50 hover:text-primary"
+                >
+                  {s.label} <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                </a>
+              ))}
+              {applicationContactSearches(posting.company, posting.role)
+                .slice(0, 2)
+                .map((search) => (
+                  <a
+                    key={search.url}
+                    href={search.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 px-2.5 py-1 text-[11px] font-medium hover:border-primary/50 hover:text-primary"
+                  >
+                    {search.label.replace(/^Search /, '')} <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                  </a>
+                ))}
+              <button
+                type="button"
+                disabled={Boolean(busy) || !userId}
+                onClick={() => void openSearchTabs()}
+                className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/5 px-2.5 py-1 text-[11px] font-medium text-primary hover:bg-primary/10 disabled:opacity-50"
+              >
+                Open tabs only
+              </button>
+            </div>
+
+            {/* Company Page Disambiguator */}
+            {companyCandidates.length > 0 && !posting.companyLinkedin && (
+              <div className="space-y-1.5 rounded-lg border border-primary/30 bg-primary/5 p-3">
+                <p className="text-xs font-semibold">Pick the right LinkedIn company page:</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {companyCandidates.slice(0, 5).map((cand) => (
+                    <button
+                      key={cand.url}
+                      type="button"
+                      onClick={() => {
+                        setPosting((curr) => ({ ...curr, companyLinkedin: cand.url }));
+                        record('Company page selected', `${cand.label} (${cand.url})`);
+                        setNotice(`Selected ${cand.label}. Click Auto-Scan to scan its People tab.`);
+                      }}
+                      className="rounded-full border border-border bg-background px-2.5 py-1 text-xs font-medium hover:border-primary/50 hover:text-primary"
+                    >
+                      {cand.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Every LinkedIn Profile Found */}
+            {linkedInRows.length > 0 ? (
+              <div className="max-h-[26rem] space-y-2 overflow-y-auto pr-1">
+                {linkedInRows.map((p) => (
+                  <div
+                    key={p.key}
+                    className="flex flex-col gap-2 rounded-lg border border-border bg-background p-3 text-xs sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-foreground">{p.name}</span>
+                        <Badge tone={p.track === 'HIRING' ? 'blue' : 'neutral'}>{slotBadgeLabel(p)}</Badge>
+                        {p.inDrafts && <Badge tone="green">In drafts</Badge>}
+                      </div>
+                      <p className="truncate text-[11px] text-muted-foreground">{p.title}</p>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      <a
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] font-medium hover:border-primary/50 hover:text-primary"
+                        href={safeHref(p.linkedinUrl)}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        <Linkedin className="h-3 w-3 text-[#0A66C2]" aria-hidden="true" />
+                        Profile
+                      </a>
+                      {!p.inDrafts && (
+                        <Button type="button" size="sm" variant="secondary" className="h-7 px-2 text-[11px]" onClick={() => addPersonToDrafts(p)}>
+                          + Draft
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground">
+                No LinkedIn profiles scanned yet. Make sure you are signed into LinkedIn in Chrome, then click <strong>Auto-Scan LinkedIn + RocketReach</strong>.
+              </p>
+            )}
+
+            {/* Chrome Scan Step Badges */}
+            {chromeSteps.length > 0 && (
+              <div className="grid gap-1.5 border-t border-border pt-3 sm:grid-cols-2">
+                {chromeSteps.map((s) => (
+                  <div
+                    key={s.step}
+                    className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-1.5 text-[11px]"
+                  >
+                    <span className="truncate font-medium">{s.label}</span>
+                    <Badge
+                      tone={
+                        s.state === 'DONE'
+                          ? 'green'
+                          : s.state === 'FAILED'
+                            ? 'red'
+                            : s.state === 'NEEDS_LOGIN' || s.state === 'NEEDS_VERIFICATION'
+                              ? 'amber'
+                              : 'neutral'
+                      }
+                      className="shrink-0"
+                    >
+                      {s.state === 'DONE' ? `${s.found}` : s.state.replace('_', ' ').toLowerCase()}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Collapsible AI Click Guide */}
+            {aiPlan && (
+              <details open className="rounded-lg border border-primary/25 bg-primary/[0.04] p-3">
+                <summary className="flex cursor-pointer items-center justify-between gap-2 text-xs font-semibold">
+                  <span className="flex items-center gap-1.5">
+                    <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                    AI Click Guide
+                  </span>
+                  <Badge tone={aiPlan.usedAi ? 'blue' : 'neutral'}>{aiPlan.usedAi ? 'AI planned' : 'Smart guide'}</Badge>
+                </summary>
+                <div className="mt-2.5 space-y-2.5 text-xs">
+                  <p className="text-muted-foreground">{aiPlan.summary}</p>
+                  <ol className="space-y-1.5">
+                    {aiPlan.whereToClick.map((step) => (
+                      <li key={step.step} className="flex items-start justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-1.5">
+                        <div className="min-w-0">
+                          <p className="font-medium text-foreground">
+                            {step.step}. {step.label}
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">{step.reason}</p>
+                        </div>
+                        {safeHref(step.url) && (
+                          <a href={safeHref(step.url)} target="_blank" rel="noreferrer" className="shrink-0 text-[11px] font-medium text-primary hover:underline">
+                            Open ↗
+                          </a>
+                        )}
+                      </li>
+                    ))}
+                  </ol>
+                  {aiPlan.whoToContact.length > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        const apply = aiPlan.whoToContact.filter((w) => w.action === 'APPLY_COLD').slice(0, 4);
+                        const ref = aiPlan.whoToContact.filter((w) => w.action === 'REFERRAL').slice(0, 2);
+                        const picked: ApplicationOutreachContact[] = [
+                          ...apply.map((w, i) => ({
+                            id: `ai-hiring-${i}-${w.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 20)}`,
+                            name: w.name,
+                            title: w.title,
+                            track: 'HIRING' as const,
+                            linkedinUrl: w.linkedinUrl,
+                            workEmail: w.workEmail,
+                            source: 'LinkedIn tab' as const,
+                            reason: w.reason,
+                          })),
+                          ...ref.map((w, i) => ({
+                            id: `ai-ref-${i}-${w.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 20)}`,
+                            name: w.name,
+                            title: w.title,
+                            track: 'REFERRAL' as const,
+                            linkedinUrl: w.linkedinUrl,
+                            workEmail: w.workEmail,
+                            source: 'LinkedIn tab' as const,
+                            reason: w.reason,
+                          })),
+                        ];
+                        if (picked.length) {
+                          setContacts(picked);
+                          setDraftSnapshots({});
+                          setSentOverrides({});
+                          setNotice(`Loaded ${picked.length} AI-recommended contacts into drafts.`);
+                        }
+                      }}
+                    >
+                      Load AI picks into drafts
+                    </Button>
+                  )}
                 </div>
               </details>
+            )}
+          </Card>
+        </div>
+      )}
 
-              <details open={manualOpen} onToggle={(e) => setManualOpen(e.currentTarget.open)}>
-                <summary className="cursor-pointer text-sm font-medium">Add a contact manually</summary>
-                <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                  <label className="block space-y-1 text-sm">
-                    Name
-                    <Input value={manual.name} maxLength={120} onChange={(e) => setManual({ ...manual, name: e.target.value })} />
-                  </label>
-                  <label className="block space-y-1 text-sm">
-                    Their current role
-                    <Input value={manual.title} maxLength={160} onChange={(e) => setManual({ ...manual, title: e.target.value })} />
-                  </label>
-                  <label className="block space-y-1 text-sm">
-                    Work email (optional)
-                    <Input
-                      type="email"
-                      value={manual.workEmail ?? ''}
-                      onChange={(e) => setManual({ ...manual, workEmail: e.target.value })}
-                    />
-                  </label>
-                  <label className="block space-y-1 text-sm">
-                    LinkedIn profile link
-                    <Input
-                      type="url"
-                      placeholder="https://www.linkedin.com/in/..."
-                      value={manual.linkedinUrl ?? ''}
-                      onChange={(e) => setManual({ ...manual, linkedinUrl: e.target.value })}
-                    />
-                  </label>
-                  <label className="block space-y-1 text-sm">
-                    Contact type
-                    <select
-                      className={select}
-                      value={manual.track}
-                      onChange={(e) =>
-                        setManual({ ...manual, track: e.target.value === 'HIRING' ? 'HIRING' : 'REFERRAL' })
-                      }
-                    >
-                      <option value="HIRING">Hiring contact (CEO / CTO / Tech HR / HR / HM)</option>
-                      <option value="REFERRAL">Referral contact (peer)</option>
-                    </select>
-                  </label>
-                </div>
-                <Button className="mt-3" type="button" variant="outline" disabled={!confirmed || Boolean(busy)} onClick={addContact}>
+      {/* Compact Optional Tools (Add Manually & RocketReach API) */}
+      {confirmed && (
+        <div className="grid gap-3 md:grid-cols-2">
+          <Card className="p-4">
+            <details open={manualOpen} onToggle={(e) => setManualOpen(e.currentTarget.open)}>
+              <summary className="flex cursor-pointer items-center gap-2 text-xs font-semibold">
+                <UserPlus className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                Add a contact manually
+              </summary>
+              <div className="mt-3 grid gap-2.5 sm:grid-cols-2">
+                <Input placeholder="Full name" value={manual.name} maxLength={120} onChange={(e) => setManual({ ...manual, name: e.target.value })} />
+                <Input placeholder="Role / title" value={manual.title} maxLength={160} onChange={(e) => setManual({ ...manual, title: e.target.value })} />
+                <Input type="email" placeholder="Work email (optional)" value={manual.workEmail ?? ''} onChange={(e) => setManual({ ...manual, workEmail: e.target.value })} />
+                <Input type="url" placeholder="https://www.linkedin.com/in/..." value={manual.linkedinUrl ?? ''} onChange={(e) => setManual({ ...manual, linkedinUrl: e.target.value })} />
+                <select
+                  className={selectClass}
+                  value={manual.track}
+                  onChange={(e) => setManual({ ...manual, track: e.target.value === 'HIRING' ? 'HIRING' : 'REFERRAL' })}
+                >
+                  <option value="HIRING">Hiring (CEO / CTO / HM / HR)</option>
+                  <option value="REFERRAL">Referral peer</option>
+                </select>
+                <Button type="button" variant="outline" disabled={!confirmed || Boolean(busy)} onClick={addContact}>
                   Add contact
                 </Button>
-              </details>
-              {(busy || notice) && (
-                <p role="status" className="text-sm text-muted-foreground">
-                  {busy || notice}
-                </p>
-              )}
-            </Card>
-          )}
+              </div>
+              <p className="mt-2 text-[11px] text-muted-foreground">
+                Tip: Highlight any contact on LinkedIn/RocketReach in Chrome → right-click → <strong>JobSpirit: Review selected contact</strong>.
+              </p>
+            </details>
+          </Card>
 
-          {(contacts.length > 0 || alternates.length > 0 || altReferrals.length > 0) && (
-            <div className="space-y-4">
-              <Card className="p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="space-y-0.5">
-                    <h2 className="font-semibold">3. Personalized emails &amp; LinkedIn outreach</h2>
-                    <p className="text-xs text-muted-foreground">
-                      {hiringCount} hiring · {referralCount} referral · {emailReadyCount} with work email ·{' '}
-                      {gmail.data?.connected ? `Gmail: ${gmail.data.email}` : 'Gmail not connected'}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {!gmail.data?.connected ? (
-                      <button type="button" onClick={() => void connectGmailHere()} className={linkStyle}>
-                        Connect Gmail →
-                      </button>
-                    ) : (
-                      <Button
-                        type="button"
-                        disabled={Boolean(busy) || batchSending || readyEmails.length === 0}
-                        onClick={() => setShowBatchConfirm((v) => !v)}
-                      >
-                        <Mail className="h-4 w-4" aria-hidden="true" />
-                        Send all reviewed emails ({readyEmails.length})
-                      </Button>
-                    )}
-                  </div>
-                </div>
-
-                {showBatchConfirm && readyEmails.length > 0 && gmail.data?.email && (
-                  <div className="rounded-lg border border-primary/30 bg-primary/5 p-3 space-y-3">
-                    <p className="text-xs font-semibold">
-                      Review before sending {selectedBatchEmails.length} of {readyEmails.length} separate email{selectedBatchEmails.length === 1 ? '' : 's'} from {gmail.data.email}
-                    </p>
-                    <ul className="space-y-1.5 text-xs">
-                      {readyEmails.map(({ contact, snap }) => {
-                        const checked = !excludedBatchIds.includes(contact.id);
-                        return (
-                          <li key={contact.id} className="flex flex-wrap items-center justify-between gap-2 rounded bg-background px-2.5 py-1.5">
-                            <label className="flex items-center gap-2 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={(e) =>
-                                  setExcludedBatchIds((prev) =>
-                                    e.target.checked ? prev.filter((id) => id !== contact.id) : [...prev, contact.id],
-                                  )
-                                }
-                              />
-                              <span>
-                                <strong>{contact.name}</strong> ({contact.track === 'HIRING' ? 'Application' : 'Referral'}) → {snap.address}
-                              </span>
-                            </label>
-                            <span className="truncate max-w-xs text-muted-foreground">
-                              {snap.subject}
-                              {snap.attach && snap.resumeName ? ` · 📎 ${snap.resumeName}` : ''}
-                            </span>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                    <div className="flex flex-wrap gap-2">
-                      <Button type="button" size="sm" disabled={batchSending || selectedBatchEmails.length === 0} onClick={() => void sendAllReviewedEmails()}>
-                        {batchSending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-                        Confirm &amp; send {selectedBatchEmails.length} email{selectedBatchEmails.length === 1 ? '' : 's'}
-                      </Button>
-                      <Button type="button" size="sm" variant="ghost" disabled={batchSending} onClick={() => setShowBatchConfirm(false)}>
-                        Cancel
-                      </Button>
-                    </div>
-                  </div>
-                )}
-
-                {(alternates.length > 0 || altReferrals.length > 0) && (
-                  <div className="grid gap-3 pt-1 sm:grid-cols-2">
-                    {alternates.length > 0 && (
-                      <label className="block space-y-1 text-xs">
-                        Swap a hiring contact
-                        <select className={select} value="" onChange={(e) => { if (e.target.value) swapContact('HIRING', e.target.value); }}>
-                          <option value="">Choose alternate CEO / CTO / Tech HR / HR / HM…</option>
-                          {alternates.map(({ id, name, title, workEmail }) => (
-                            <option key={id} value={id}>
-                              {name} · {title} {workEmail ? '✓ email' : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    )}
-                    {altReferrals.length > 0 && (
-                      <label className="block space-y-1 text-xs">
-                        Swap a referral contact
-                        <select className={select} value="" onChange={(e) => { if (e.target.value) swapContact('REFERRAL', e.target.value); }}>
-                          <option value="">Choose alternate referral peer…</option>
-                          {altReferrals.map(({ id, name, title, workEmail }) => (
-                            <option key={id} value={id}>
-                              {name} · {title} {workEmail ? '✓ email' : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    )}
-                  </div>
-                )}
-              </Card>
-
-              {contacts.map((contact) => (
-                <ContactDrafts
-                  key={`${contact.id}:${profileId}:${descriptionRevision}`}
-                  userId={userId}
-                  contact={contact}
-                  posting={posting}
-                  profileId={profileId}
-                  gmail={gmail.data}
-                  apiKey={key}
-                  savedTemplates={templates.data ?? []}
-                  starterTemplates={starterTemplates.data ?? []}
-                  externalSentTo={sentOverrides[contact.id]}
-                  sentHistoryByEmail={sentHistoryByEmail}
-                  onSnapshot={(snap) => handleSnapshot(contact.id, snap)}
-                  onRemove={() => {
-                    setContacts((current) => current.filter((item) => item.id !== contact.id));
-                    setDraftSnapshots((prev) => {
-                      const next = { ...prev };
-                      delete next[contact.id];
-                      return next;
-                    });
-                  }}
-                  onActivity={record}
+          <Card className="p-4">
+            <details>
+              <summary className="cursor-pointer text-xs font-semibold">RocketReach API lookup · optional fallback</summary>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Input
+                  type="password"
+                  className="min-w-48 flex-1"
+                  placeholder="Paste RocketReach API key"
+                  value={key}
+                  maxLength={256}
+                  autoComplete="off"
+                  disabled={Boolean(busy)}
+                  onChange={(e) => setKey(e.target.value)}
                 />
-              ))}
-            </div>
-          )}
+                <Button type="button" variant="outline" disabled={Boolean(busy) || !confirmed || !key.trim()} onClick={() => void findContactsApi()}>
+                  Find via API
+                </Button>
+              </div>
+            </details>
+          </Card>
         </div>
-      </div>
+      )}
+
+      {/* ── Section 3: Drafts & 1-Click Send ────────────────────────────────────────────────── */}
+      {(contacts.length > 0 || alternates.length > 0 || altReferrals.length > 0) && (
+        <section aria-label="Personalized drafts and send" className="space-y-4">
+          <Card className="space-y-3 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold">Drafts &amp; 1-Click Send</h2>
+                <p className="text-xs text-muted-foreground">
+                  {hiringCount} hiring · {referralCount} referral · {emailReadyCount} with email ·{' '}
+                  {gmail.data?.connected ? `Gmail: ${gmail.data.email}` : 'Gmail not connected'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {gmail.data?.connected ? (
+                  <>
+                    <Button
+                      type="button"
+                      disabled={Boolean(busy) || batchSending || readyEmails.length === 0}
+                      onClick={() => setShowBatchConfirm((v) => !v)}
+                    >
+                      <Mail className="h-4 w-4" aria-hidden="true" />
+                      Send All Ready ({readyEmails.length})
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={Boolean(busy) || sendingSummary}
+                      onClick={() => void sendSummaryToMe()}
+                    >
+                      {sendingSummary ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                      Email Me Summary
+                    </Button>
+                  </>
+                ) : (
+                  <Button type="button" variant="outline" onClick={() => void connectGmailHere()}>
+                    Connect Gmail →
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {showBatchConfirm && readyEmails.length > 0 && gmail.data?.email && (
+              <div className="space-y-3 rounded-lg border border-primary/30 bg-primary/5 p-3">
+                <p className="text-xs font-semibold">
+                  Review before sending {selectedBatchEmails.length} of {readyEmails.length} separate email{selectedBatchEmails.length === 1 ? '' : 's'} from {gmail.data.email}
+                </p>
+                <ul className="space-y-1.5 text-xs">
+                  {readyEmails.map(({ contact, snap }) => {
+                    const checked = !excludedBatchIds.includes(contact.id);
+                    return (
+                      <li key={contact.id} className="flex flex-wrap items-center justify-between gap-2 rounded bg-background px-2.5 py-1.5">
+                        <label className="flex cursor-pointer items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) =>
+                              setExcludedBatchIds((prev) =>
+                                e.target.checked ? prev.filter((id) => id !== contact.id) : [...prev, contact.id],
+                              )
+                            }
+                          />
+                          <span>
+                            <strong>{contact.name}</strong> ({contact.track === 'HIRING' ? 'Application' : 'Referral'}) → {snap.address}
+                          </span>
+                        </label>
+                        <span className="max-w-xs truncate text-muted-foreground">
+                          {snap.subject}
+                          {snap.attach && snap.resumeName ? ` · 📎 ${snap.resumeName}` : ''}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+                <div className="flex flex-wrap gap-2">
+                  <Button type="button" size="sm" disabled={batchSending || selectedBatchEmails.length === 0} onClick={() => void sendAllReviewedEmails()}>
+                    {batchSending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                    Confirm &amp; send {selectedBatchEmails.length} email{selectedBatchEmails.length === 1 ? '' : 's'}
+                  </Button>
+                  <Button type="button" size="sm" variant="ghost" disabled={batchSending} onClick={() => setShowBatchConfirm(false)}>
+                    Cancel
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {(alternates.length > 0 || altReferrals.length > 0) && (
+              <div className="grid gap-3 pt-1 sm:grid-cols-2">
+                {alternates.length > 0 && (
+                  <label className="block space-y-1 text-xs">
+                    Swap a hiring contact
+                    <select className={selectClass} value="" onChange={(e) => { if (e.target.value) swapContact('HIRING', e.target.value); }}>
+                      <option value="">Choose alternate CEO / CTO / HM / HR…</option>
+                      {alternates.map(({ id, name, title, workEmail }) => (
+                        <option key={id} value={id}>
+                          {name} · {title} {workEmail ? '✓ email' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {altReferrals.length > 0 && (
+                  <label className="block space-y-1 text-xs">
+                    Swap a referral contact
+                    <select className={selectClass} value="" onChange={(e) => { if (e.target.value) swapContact('REFERRAL', e.target.value); }}>
+                      <option value="">Choose alternate referral peer…</option>
+                      {altReferrals.map(({ id, name, title, workEmail }) => (
+                        <option key={id} value={id}>
+                          {name} · {title} {workEmail ? '✓ email' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
+            )}
+          </Card>
+
+          <div className="grid gap-4 lg:grid-cols-2">
+            {contacts.map((contact) => (
+              <ContactDrafts
+                key={`${contact.id}:${profileId}:${descriptionRevision}`}
+                userId={userId}
+                contact={contact}
+                posting={posting}
+                profileId={profileId}
+                gmail={gmail.data}
+                apiKey={key}
+                savedTemplates={templates.data ?? []}
+                starterTemplates={starterTemplates.data ?? []}
+                externalSentTo={sentOverrides[contact.id]}
+                sentHistoryByEmail={sentHistoryByEmail}
+                grabbing={Boolean(grabbingKey && (grabbingKey === contact.id || grabbingKey === normName(contact.name)))}
+                onGrabRocketReach={() =>
+                  void grabEmailFromRocketReach({
+                    name: contact.name,
+                    title: contact.title,
+                    track: contact.track,
+                    id: contact.id,
+                    linkedinUrl: contact.linkedinUrl,
+                  })
+                }
+                onSnapshot={(snap) => handleSnapshot(contact.id, snap)}
+                onRemove={() => {
+                  setContacts((current) => current.filter((item) => item.id !== contact.id));
+                  setDraftSnapshots((prev) => {
+                    const next = { ...prev };
+                    delete next[contact.id];
+                    return next;
+                  });
+                }}
+                onActivity={record}
+              />
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 }
@@ -1843,6 +2820,8 @@ function ContactDrafts({
   starterTemplates,
   externalSentTo,
   sentHistoryByEmail,
+  grabbing,
+  onGrabRocketReach,
   onSnapshot,
   onRemove,
   onActivity,
@@ -1857,6 +2836,8 @@ function ContactDrafts({
   starterTemplates: Template[];
   externalSentTo?: string;
   sentHistoryByEmail: Map<string, { sentAt: string; subject: string }>;
+  grabbing: boolean;
+  onGrabRocketReach: () => void;
   onSnapshot: (snap: ContactDraftSnapshot) => void;
   onRemove: () => void;
   onActivity: (title: string, detail: string, needsAttention?: boolean) => void;
@@ -1910,7 +2891,6 @@ function ContactDrafts({
 
   const setDraft = (newDraft: Draft) => setDrafts((current) => ({ ...current, [medium]: newDraft }));
 
-  // Sync verified work email & status when background enrichment updates after render.
   const prevContactEmail = useRef(contact.workEmail ?? '');
   useEffect(() => {
     const incoming = contact.workEmail ?? '';
@@ -1922,7 +2902,6 @@ function ContactDrafts({
     if (contact.emailEvidence) setLiveEvidence(contact.emailEvidence);
   }, [contact.workEmail, contact.emailStatus, contact.emailEvidence, address]);
 
-  // Report latest email draft upward for "Send all reviewed emails".
   useEffect(() => {
     onSnapshot({
       address,
@@ -1935,8 +2914,6 @@ function ContactDrafts({
     });
   }, [address, emailDraft.subject, emailDraft.body, emailDraft.resume?.id, emailDraft.resume?.fileName, attach, effectiveSentTo, onSnapshot]);
 
-  // Automatically prepare crisp grounded starter drafts across Email + DM + Connection Note.
-  // Depend on stable primitives so background email/domain enrichment never triggers redundant re-drafting.
   useEffect(() => {
     if (!profileId) return;
     const controller = new AbortController();
@@ -2061,14 +3038,6 @@ function ContactDrafts({
       });
       setDraft(result);
       setNotice(overrideIntent === 'FOLLOW_UP' ? 'Follow-up draft ready to review.' : 'Personalized draft ready to review.');
-      const format = isEmail
-        ? intent === 'REFERRAL'
-          ? 'Referral email'
-          : 'Application email'
-        : medium === 'NOTE'
-          ? 'Connection note'
-          : 'LinkedIn DM';
-      onActivity(`${format} drafted`, `${contact.name} · Ready for review`);
     });
 
   const saveTemplate = () =>
@@ -2086,7 +3055,7 @@ function ContactDrafts({
       await qc.invalidateQueries({ queryKey: ['outreach-templates'] });
       setTemplateId(saved.id);
       setTemplateName('');
-      setNotice(`Saved role-wise template "${fullName}".`);
+      setNotice(`Saved template "${fullName}".`);
     });
 
   const deleteSavedTemplate = (id: string) =>
@@ -2124,7 +3093,7 @@ function ContactDrafts({
       });
       setSentTo(to);
       setNotice(`Email sent to ${to}${result.attached ? ' with your resume' : ''}.${result.warning ? ` ${result.warning}` : ''}`);
-      onActivity('Email sent through Gmail', `${contact.name}${result.attached ? ' · Resume attached' : ''}.`);
+      onActivity('Email sent through Gmail', `${contact.name}${result.attached ? ' · Resume included' : ''}.`);
       void qc.invalidateQueries({ queryKey: ['outreach-history'] });
     });
 
@@ -2148,38 +3117,33 @@ function ContactDrafts({
     run('Copying message…', async () => {
       await navigator.clipboard.writeText(draft.body);
       setNotice(medium === 'NOTE' ? 'Connection note copied.' : 'LinkedIn DM copied.');
-      onActivity(medium === 'NOTE' ? 'Connection note copied' : 'LinkedIn draft copied', `${contact.name}`);
     });
 
   const hasEmail = emailValid(address);
   const priorSent = hasEmail ? sentHistoryByEmail.get(address.trim().toLowerCase()) : undefined;
 
   return (
-    <Card className="space-y-4 p-5" aria-label={`${contact.name} outreach`}>
-      <header className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
+    <Card className="space-y-3.5 p-5" aria-label={`${contact.name} outreach`}>
+      <header className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <Badge tone={intent === 'REFERRAL' ? 'neutral' : 'blue'}>
-              {intent === 'REFERRAL' ? 'Referral contact' : 'Hiring contact'}
-            </Badge>
-            {contact.reason && <Badge tone="amber">{contact.reason}</Badge>}
-            {contact.source && <Badge>{contact.source}</Badge>}
+            <Badge tone={intent === 'REFERRAL' ? 'neutral' : 'blue'}>{slotBadgeLabel(contact)}</Badge>
             {effectiveSentTo ? (
               <Badge tone="green">
                 <CheckCircle2 className="mr-1 h-3 w-3" /> Sent
               </Badge>
             ) : priorSent ? (
               <Badge tone="amber">
-                Already emailed{priorSent.sentAt ? ` · ${new Date(priorSent.sentAt).toLocaleDateString()}` : ''}
+                Emailed{priorSent.sentAt ? ` · ${new Date(priorSent.sentAt).toLocaleDateString()}` : ''}
               </Badge>
             ) : hasEmail ? (
               <Badge tone="green">Email ready</Badge>
             ) : (
-              <Badge tone="amber">No email · LinkedIn ready</Badge>
+              <Badge tone="amber">LinkedIn ready</Badge>
             )}
           </div>
-          <h3 className="font-semibold">{contact.name}</h3>
-          <p className="text-sm text-muted-foreground">
+          <h3 className="truncate font-semibold">{contact.name}</h3>
+          <p className="truncate text-xs text-muted-foreground">
             {contact.title} · {posting.company}
           </p>
         </div>
@@ -2188,7 +3152,7 @@ function ContactDrafts({
         </Button>
       </header>
 
-      <div className="flex flex-wrap gap-2" aria-label="Draft channel">
+      <div className="flex flex-wrap gap-1.5" aria-label="Draft channel">
         {(['EMAIL', 'DM', 'NOTE'] as const).map((choice) => (
           <Button
             key={choice}
@@ -2199,7 +3163,7 @@ function ContactDrafts({
             disabled={Boolean(busy)}
             onClick={() => setMedium(choice)}
           >
-            {choice === 'EMAIL' ? 'Email' : choice === 'DM' ? 'LinkedIn DM' : 'Connection note'}
+            {choice === 'EMAIL' ? 'Email' : choice === 'DM' ? 'LinkedIn DM' : 'Connect Note'}
           </Button>
         ))}
       </div>
@@ -2207,13 +3171,11 @@ function ContactDrafts({
       {isEmail && (
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-end gap-2">
-            <label className="min-w-56 flex-1 space-y-1 text-sm">
-              <span className="flex flex-wrap items-center gap-2">
+            <label className="min-w-48 flex-1 space-y-1 text-xs font-medium">
+              <span className="flex flex-wrap items-center gap-1.5">
                 <span>Work email</span>
                 {emailStatusMeta(liveStatus) && (
-                  <Badge tone={emailStatusMeta(liveStatus)!.tone}>
-                    {emailStatusMeta(liveStatus)!.label}
-                  </Badge>
+                  <Badge tone={emailStatusMeta(liveStatus)!.tone}>{emailStatusMeta(liveStatus)!.label}</Badge>
                 )}
               </span>
               <Input
@@ -2227,15 +3189,33 @@ function ContactDrafts({
                 }}
               />
             </label>
-            {!effectiveSentTo && emailValid(address) && (
-              <Button type="button" variant="outline" className="h-10" disabled={Boolean(busy) || validating} onClick={() => void validateTypedEmail()}>
+            {!effectiveSentTo && !isInboxContact(contact) && (
+              <Button
+                type="button"
+                variant="outline"
+                className="h-10 shrink-0 text-xs"
+                disabled={!userId || Boolean(busy) || grabbing}
+                onClick={onGrabRocketReach}
+              >
+                {grabbing ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : null}
+                Grab on RocketReach
+              </Button>
+            )}
+            {!effectiveSentTo && hasEmail && (
+              <Button
+                type="button"
+                variant="outline"
+                className="h-10 shrink-0 text-xs"
+                disabled={Boolean(busy) || validating}
+                onClick={() => void validateTypedEmail()}
+              >
                 {validating ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : null}
                 Validate
               </Button>
             )}
             {!address && apiKey && /^\d+$/.test(contact.id) && (
-              <Button type="button" variant="outline" disabled={Boolean(busy)} onClick={() => void lookupEmail()}>
-                {lookupPending ? 'Check lookup status' : 'Look up work email'}
+              <Button type="button" variant="outline" className="h-10 text-xs" disabled={Boolean(busy)} onClick={() => void lookupEmail()}>
+                {lookupPending ? 'Check status' : 'API Lookup'}
               </Button>
             )}
           </div>
@@ -2258,7 +3238,7 @@ function ContactDrafts({
             </p>
           )}
           {contact.emailAlternates && contact.emailAlternates.length > 0 && !effectiveSentTo && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1 text-[11px]">
               <span className="text-muted-foreground">Alternates:</span>
               {contact.emailAlternates.map((alt) => (
                 <button
@@ -2271,7 +3251,7 @@ function ContactDrafts({
                   className={`rounded-full border px-2 py-0.5 ${
                     address === alt
                       ? 'border-primary bg-primary/10 text-primary'
-                      : 'border-border bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground'
+                      : 'border-border bg-background text-muted-foreground hover:border-primary/40'
                   }`}
                 >
                   {alt}
@@ -2282,211 +3262,137 @@ function ContactDrafts({
         </div>
       )}
 
-      {/* Role-wise Custom & Starter Template Studio */}
+      {/* Role-wise Template Studio */}
       <details>
-        <summary className="cursor-pointer text-sm font-medium">Role-wise templates &amp; your own wording</summary>
-        <div className="mt-3 space-y-3 rounded-lg border border-border bg-muted/30 p-3">
+        <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+          Role-wise templates &amp; custom wording
+        </summary>
+        <div className="mt-2.5 space-y-2.5 rounded-lg border border-border bg-muted/30 p-3">
           {matchingStarters.length > 0 && (
-            <div className="space-y-1.5">
-              <p className="text-xs font-semibold text-muted-foreground">Load a strong preset</p>
-              <div className="flex flex-wrap gap-1.5">
-                {matchingStarters.map((st) => (
-                  <button
-                    key={st.id}
-                    type="button"
-                    className="rounded-full border border-border bg-background px-2.5 py-1 text-xs font-medium hover:border-primary/50 hover:text-primary"
-                    onClick={() => {
-                      setTemplateId('');
-                      setTemplateSubject(st.subject);
-                      setTemplateBody(st.body);
-                      setTemplateName(st.name);
-                      setTemplateRoleTag(posting.role);
-                    }}
-                  >
-                    {st.name}
-                  </button>
-                ))}
-              </div>
+            <div className="flex flex-wrap gap-1.5">
+              {matchingStarters.map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  className="rounded-full border border-border bg-background px-2.5 py-0.5 text-[11px] font-medium hover:border-primary/50 hover:text-primary"
+                  onClick={() => {
+                    setTemplateId('');
+                    setTemplateSubject(st.subject);
+                    setTemplateBody(st.body);
+                    setTemplateName(st.name);
+                    setTemplateRoleTag(posting.role);
+                  }}
+                >
+                  {st.name}
+                </button>
+              ))}
             </div>
           )}
-
-          <div className="flex flex-wrap items-end gap-2">
-            <label className="min-w-52 flex-1 space-y-1 text-xs">
-              Saved templates ({intent === 'REFERRAL' ? 'Referral' : 'Application'})
-              <select
-                className={select}
-                disabled={Boolean(busy)}
-                value={templateId}
-                onChange={(e) => {
-                  const id = e.target.value;
-                  setTemplateId(id);
-                  const found = matchingSaved.find((t) => t.id === id);
-                  if (found) {
-                    const parsed = parseRoleTemplateName(found.name);
-                    setTemplateSubject(found.subject);
-                    setTemplateBody(found.body);
-                    setTemplateName(parsed.label);
-                    setTemplateRoleTag(parsed.roleTag || posting.role);
-                  }
-                }}
-              >
-                <option value="">Choose saved or write custom below</option>
-                {matchingSaved.map((item) => {
-                  const parsed = parseRoleTemplateName(item.name);
-                  return (
-                    <option key={item.id} value={item.id}>
-                      {parsed.roleTag ? `[${parsed.roleTag}] ${parsed.label}` : parsed.label}
-                    </option>
-                  );
-                })}
-              </select>
-            </label>
+          <div className="flex items-end gap-2">
+            <select
+              className={selectClass}
+              disabled={Boolean(busy)}
+              value={templateId}
+              onChange={(e) => {
+                const id = e.target.value;
+                setTemplateId(id);
+                const found = matchingSaved.find((t) => t.id === id);
+                if (found) {
+                  const parsed = parseRoleTemplateName(found.name);
+                  setTemplateSubject(found.subject);
+                  setTemplateBody(found.body);
+                  setTemplateName(parsed.label);
+                  setTemplateRoleTag(parsed.roleTag || posting.role);
+                }
+              }}
+            >
+              <option value="">Choose saved template…</option>
+              {matchingSaved.map((item) => {
+                const parsed = parseRoleTemplateName(item.name);
+                return (
+                  <option key={item.id} value={item.id}>
+                    {parsed.roleTag ? `[${parsed.roleTag}] ${parsed.label}` : parsed.label}
+                  </option>
+                );
+              })}
+            </select>
             {selectedSaved && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-10"
-                disabled={Boolean(busy)}
-                onClick={() => void deleteSavedTemplate(selectedSaved.id)}
-              >
-                <Trash2 className="h-3.5 w-3.5" /> Delete
+              <Button type="button" variant="outline" size="sm" className="h-10 shrink-0" disabled={Boolean(busy)} onClick={() => void deleteSavedTemplate(selectedSaved.id)}>
+                <Trash2 className="h-3.5 w-3.5" />
               </Button>
             )}
           </div>
-
           {isEmail && (
-            <label className="block space-y-1 text-xs">
-              Template subject
-              <Input maxLength={200} disabled={Boolean(busy)} value={templateSubject} onChange={(e) => setTemplateSubject(e.target.value)} />
-            </label>
+            <Input maxLength={200} placeholder="Template subject" disabled={Boolean(busy)} value={templateSubject} onChange={(e) => setTemplateSubject(e.target.value)} />
           )}
-          <label className="block space-y-1 text-xs">
-            Your template or rough draft
-            <Textarea
-              rows={4}
-              maxLength={4000}
-              disabled={Boolean(busy)}
-              value={templateBody}
-              placeholder="Write in your own voice using variables like {{recruiter_first_name}}, {{recipient_role}}, {{company}}, {{role}}, {{top_experience}}, {{top_project}}, {{top_skills}}, {{application_url}}."
-              onChange={(e) => setTemplateBody(e.target.value)}
-            />
-          </label>
-          <p className="text-[11px] text-muted-foreground">
-            Variables: {'{{recruiter_first_name}}'}, {'{{recipient_role}}'}, {'{{company}}'}, {'{{role}}'}, {'{{top_experience}}'}, {'{{top_project}}'}, {'{{top_skills}}'}, {'{{top_match}}'}, {'{{application_url}}'}, {'{{resume_note}}'}.
-          </p>
+          <Textarea
+            rows={3}
+            maxLength={4000}
+            disabled={Boolean(busy)}
+            value={templateBody}
+            placeholder="Write your own template with {{recruiter_first_name}}, {{company}}, {{role}}, {{top_experience}}, {{top_project}}, {{application_url}}..."
+            onChange={(e) => setTemplateBody(e.target.value)}
+          />
           <div className="grid gap-2 sm:grid-cols-3">
-            <label className="block space-y-1 text-xs">
-              Role tag
-              <Input
-                disabled={Boolean(busy)}
-                placeholder="e.g. Product Analyst"
-                maxLength={40}
-                value={templateRoleTag}
-                onChange={(e) => setTemplateRoleTag(e.target.value)}
-              />
-            </label>
-            <label className="block space-y-1 text-xs">
-              Template name
-              <Input
-                disabled={Boolean(busy)}
-                placeholder={`${intent === 'REFERRAL' ? 'Referral' : 'Application'} v1`}
-                maxLength={50}
-                value={templateName}
-                onChange={(e) => setTemplateName(e.target.value)}
-              />
-            </label>
-            <label className="block space-y-1 text-xs">
-              Use wording
-              <select
-                className={select}
-                disabled={Boolean(busy)}
-                value={templateMode}
-                onChange={(e) => setTemplateMode(e.target.value === 'asis' ? 'asis' : 'improve')}
-              >
-                <option value="improve">Adapt to role &amp; person</option>
-                <option value="asis">Fill details only</option>
-              </select>
-            </label>
+            <Input placeholder="Role tag" maxLength={40} value={templateRoleTag} onChange={(e) => setTemplateRoleTag(e.target.value)} />
+            <Input placeholder="Template name" maxLength={50} value={templateName} onChange={(e) => setTemplateName(e.target.value)} />
+            <select className={selectClass} value={templateMode} onChange={(e) => setTemplateMode(e.target.value === 'asis' ? 'asis' : 'improve')}>
+              <option value="improve">Adapt to role</option>
+              <option value="asis">Fill details only</option>
+            </select>
           </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={Boolean(busy) || !templateName.trim() || templateBody.trim().length < 10}
-            onClick={() => void saveTemplate()}
-          >
-            Save role-wise template
+          <Button type="button" variant="outline" size="sm" disabled={Boolean(busy) || !templateName.trim() || templateBody.trim().length < 10} onClick={() => void saveTemplate()}>
+            Save template
           </Button>
         </div>
       </details>
 
-      <div className="flex flex-wrap items-center gap-3">
-        <Button
-          type="button"
-          variant="secondary"
-          disabled={!profileId || Boolean(busy) || preparing || Boolean(isEmail && effectiveSentTo)}
-          onClick={() => void generate()}
-        >
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" size="sm" variant="secondary" disabled={!profileId || Boolean(busy) || preparing || Boolean(isEmail && effectiveSentTo)} onClick={() => void generate()}>
           <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-          Write {isEmail ? 'personalized email' : medium === 'NOTE' ? 'connection note' : 'LinkedIn DM'}
+          Write {isEmail ? 'email' : medium === 'NOTE' ? 'note' : 'DM'}
         </Button>
-        <Button
-          type="button"
-          variant="outline"
-          disabled={!profileId || Boolean(busy) || preparing || Boolean(isEmail && effectiveSentTo)}
-          onClick={() => void generate('FOLLOW_UP')}
-        >
+        <Button type="button" size="sm" variant="outline" disabled={!profileId || Boolean(busy) || preparing || Boolean(isEmail && effectiveSentTo)} onClick={() => void generate('FOLLOW_UP')}>
           Write follow-up
         </Button>
         {isEmail && (
-          <label className="flex items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              checked={attach}
-              disabled={Boolean(busy) || Boolean(effectiveSentTo)}
-              onChange={(e) => setAttach(e.target.checked)}
-            />
-            Include my resume
+          <label className="flex items-center gap-1.5 text-xs">
+            <input type="checkbox" checked={attach} disabled={Boolean(busy) || Boolean(effectiveSentTo)} onChange={(e) => setAttach(e.target.checked)} />
+            Include resume
           </label>
-        )}
-        {isEmail && attach && draft.resume && (
-          <span className="text-xs text-muted-foreground">{draft.resume.fileName}</span>
         )}
       </div>
 
       {isEmail && (
-        <label className="block space-y-1 text-sm">
-          Subject
-          <Input
-            maxLength={200}
-            value={draft.subject}
-            disabled={Boolean(busy) || Boolean(effectiveSentTo)}
-            onChange={(e) => setDraft({ ...draft, subject: e.target.value })}
-          />
-        </label>
+        <Input
+          maxLength={200}
+          aria-label="Subject"
+          placeholder="Email subject"
+          value={draft.subject}
+          disabled={Boolean(busy) || Boolean(effectiveSentTo)}
+          onChange={(e) => setDraft({ ...draft, subject: e.target.value })}
+        />
       )}
 
-      <label className="block space-y-1 text-sm">
-        <span className="flex items-center justify-between">
-          <span>{isEmail ? 'Email' : medium === 'NOTE' ? 'Connection note' : 'LinkedIn message'}</span>
-          {!isEmail && (
-            <span className={`text-xs tabular-nums ${draft.body.length > limit ? 'text-destructive' : 'text-muted-foreground'}`}>
+      <div className="space-y-1">
+        {!isEmail && (
+          <div className="flex justify-end text-[11px] tabular-nums text-muted-foreground">
+            <span className={draft.body.length > limit ? 'text-destructive' : ''}>
               {draft.body.length}/{limit}
             </span>
-          )}
-        </span>
+          </div>
+        )}
         <Textarea
-          rows={isEmail ? 7 : 4}
+          rows={isEmail ? 6 : 4}
           maxLength={limit}
           value={draft.body}
           disabled={Boolean(busy) || Boolean(isEmail && effectiveSentTo)}
           onChange={(e) => setDraft({ ...draft, body: e.target.value })}
         />
-      </label>
+      </div>
 
       {draft.userClaimWarnings?.length ? (
-        <ul className="list-disc space-y-1 pl-5 text-xs text-amber-600 dark:text-amber-400">
+        <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-amber-600 dark:text-amber-400">
           {draft.userClaimWarnings.map((warning) => (
             <li key={warning}>{warning}</li>
           ))}
@@ -2497,6 +3403,7 @@ function ContactDrafts({
         <div className="flex flex-wrap items-center gap-2">
           <Button
             type="button"
+            size="sm"
             disabled={
               Boolean(busy) ||
               Boolean(effectiveSentTo) ||
@@ -2512,7 +3419,7 @@ function ContactDrafts({
           </Button>
           {hasEmail && draft.subject.trim() && draft.body.trim().length >= 10 && !effectiveSentTo && (
             <a
-              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-sm font-medium hover:border-primary/50 hover:text-primary"
+              className="inline-flex h-9 items-center gap-1 rounded-lg border border-border bg-background px-3 text-xs font-medium hover:border-primary/50 hover:text-primary"
               href={`https://mail.google.com/mail/?${new URLSearchParams({
                 view: 'cm',
                 fs: '1',
@@ -2526,49 +3433,37 @@ function ContactDrafts({
               Open in Gmail <ExternalLink className="h-3 w-3" aria-hidden="true" />
             </a>
           )}
-          {!gmail?.email && (
-            <a href="/outreach" target="_blank" rel="noreferrer" className="text-xs font-medium text-primary underline underline-offset-4">
-              Connect Gmail to send directly →
-            </a>
-          )}
         </div>
       ) : (
         <div className="flex flex-wrap items-center gap-2">
           {contact.linkedinUrl && (
-            <Button
-              type="button"
-              disabled={!userId || !draft.body.trim() || Boolean(busy)}
-              onClick={() => void typeOnLinkedIn()}
-            >
-              {busy.startsWith('Opening LinkedIn') ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <Send className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              Open &amp; type {medium === 'NOTE' ? 'connection note' : 'DM'} on LinkedIn
+            <Button type="button" size="sm" disabled={!userId || !draft.body.trim() || Boolean(busy)} onClick={() => void typeOnLinkedIn()}>
+              {busy.startsWith('Opening LinkedIn') ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+              Open &amp; type {medium === 'NOTE' ? 'note' : 'DM'}
             </Button>
           )}
-          <Button type="button" variant="outline" disabled={!draft.body.trim() || Boolean(busy)} onClick={() => void copy()}>
-            Copy {medium === 'NOTE' ? 'note' : 'DM'}
+          <Button type="button" size="sm" variant="outline" disabled={!draft.body.trim() || Boolean(busy)} onClick={() => void copy()}>
+            Copy
           </Button>
           <a
-            className={linkStyle}
+            className="inline-flex h-9 items-center gap-1 rounded-lg border border-border bg-background px-3 text-xs font-medium hover:border-primary/50 hover:text-primary"
             href={safeHref(contact.linkedinUrl) || linkedInSearch('people', `${contact.name} ${posting.company}`)}
             target="_blank"
             rel="noreferrer"
           >
+            <Linkedin className="h-3 w-3 text-[#0A66C2]" aria-hidden="true" />
             {contact.linkedinUrl ? 'Open profile' : 'Find on LinkedIn'}
           </a>
         </div>
       )}
 
       {(busy || preparing || notice) && (
-        <p role="status" className="text-xs text-muted-foreground">
-          {busy || (preparing ? 'Preparing Email, DM & Connection note starters…' : notice)}
+        <p role="status" className="text-[11px] text-muted-foreground">
+          {busy || (preparing ? 'Preparing Email, DM & Note starters…' : notice)}
         </p>
       )}
       {error && (
-        <p role="alert" className="text-xs text-destructive">
+        <p role="alert" className="text-[11px] text-destructive">
           {error}
         </p>
       )}

@@ -24,6 +24,8 @@ const ALLOWED_ACTIONS = new Set([
   'OPEN_OUTREACH_CONTACT_SEARCHES',
   'SCAN_CAREER_CONTACTS',
   'COMPOSE_LINKEDIN_DRAFT',
+  'FETCH_ROCKETREACH_EMAIL',
+  'FIND_LEADERSHIP_CONTACT',
 ]);
 
 window.addEventListener('message', (event: MessageEvent) => {

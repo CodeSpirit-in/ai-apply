@@ -4,6 +4,7 @@ import type {
   AuthTokensResponse,
   CareerChromeScanResult,
   LinkedInComposeTabResult,
+  RocketReachEmailFetchResult,
 } from '@applypilot/shared-types';
 import { apiFetch, getStoredTokens } from './api';
 
@@ -67,7 +68,9 @@ function sendToExtension<T>(action: string, payload?: unknown, timeoutMs = 2000)
           new Error(
             /unsupported bridge action/i.test(rawErr)
               ? 'An older JobSpirit extension copy is running in Chrome. In chrome://extensions, reload the extension loaded from apps/extension/dist (disable any duplicate copy), then refresh this page.'
-              : rawErr,
+              : /extension context invalidated/i.test(rawErr)
+                ? 'The JobSpirit extension was just reloaded. Refresh this page (F5 / Ctrl+R) and try again.'
+                : rawErr,
           ),
         );
       } else {
@@ -135,6 +138,20 @@ export function composeLinkedInViaExtension(
   text: string,
 ): Promise<LinkedInComposeTabResult> {
   return sendToExtension('COMPOSE_LINKEDIN_DRAFT', { userId, linkedinUrl, text }, 25_000);
+}
+
+export function fetchRocketReachEmailViaExtension(
+  userId: string,
+  input: { name?: string; roleQuery?: string; company: string; companyDomain?: string; excludeEmails?: string[] },
+): Promise<RocketReachEmailFetchResult> {
+  return sendToExtension('FETCH_ROCKETREACH_EMAIL', { userId, ...input }, 85_000);
+}
+
+export function findLeadershipContactViaExtension(
+  userId: string,
+  input: { roleQuery: string; company: string; companyDomain?: string; excludeEmails?: string[] },
+): Promise<RocketReachEmailFetchResult> {
+  return sendToExtension('FIND_LEADERSHIP_CONTACT', { userId, ...input }, 95_000);
 }
 
 export function subscribeOutreachContactSelection(listener: () => void): () => void {

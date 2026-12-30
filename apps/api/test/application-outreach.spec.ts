@@ -1,4 +1,4 @@
-import { ApplicationOutreachController, linkedInEntity, postingFromHtml, rocketReachWorkEmail, shortlistApplicationContacts } from '../src/outreach/application-outreach';
+import { ApplicationOutreachController, evaluateContactDeterministic, linkedInEntity, postingFromHtml, rocketReachWorkEmail, shortlistApplicationContacts } from '../src/outreach/application-outreach';
 import { buildCandidateDomains, discoverCompanyDomain, enrichCareerEmails, generatePersonCandidates } from '../src/outreach/email-enrichment';
 import { buildTemplateOutreach } from '../src/ai/quality/outreach-template';
 import { GmailService, signOAuthState, verifyOAuthStateData } from '../src/outreach/outreach.module';
@@ -414,5 +414,72 @@ describe('application outreach', () => {
     expect(res.publicFounders).toEqual([]);
     if (origGravatar === undefined) delete process.env.EMAIL_CHECK_GRAVATAR;
     else process.env.EMAIL_CHECK_GRAVATAR = origGravatar;
+  });
+
+  it('guarantees separate CEO/Founder, CTO, Hiring Manager, and HR slots even when multiple executives appear', () => {
+    const result = shortlistApplicationContacts(company, 'Backend Engineer', [
+      { id: 10, name: 'Asha CEO', current_title: 'Founder & CEO', current_employer: company, current_work_email: 'asha@bright.example.org' },
+      { id: 11, name: 'Vikram CoFounder', current_title: 'Co-Founder', current_employer: company, current_work_email: 'vikram@bright.example.org' },
+      { id: 12, name: 'Riya CTO', current_title: 'CTO', current_employer: company },
+      { id: 13, name: 'Kabir HM', current_title: 'Engineering Manager', current_employer: company },
+      { id: 14, name: 'Neha HR', current_title: 'Technical Recruiter', current_employer: company },
+      { id: 15, name: 'Dev Peer', current_title: 'Senior Backend Engineer', current_employer: company },
+    ]);
+    expect(result.contacts.map(({ id, track }) => [id, track])).toEqual([
+      ['10', 'HIRING'],
+      ['12', 'HIRING'],
+      ['13', 'HIRING'],
+      ['14', 'HIRING'],
+      ['15', 'REFERRAL'],
+    ]);
+  });
+
+  it('evaluates RocketReach candidates accurately: rejects wrong/foreign companies and tags CEO/CTO/HM/HR', () => {
+    expect(evaluateContactDeterministic({
+      company: 'Lokal App',
+      role: 'Product Analyst',
+      companyDomain: 'getlokalapp.com',
+      candidateName: 'Maxime Blanchet',
+      candidateTitle: 'Co-founder',
+      candidateCompany: 'TONIQ',
+      candidateSnippet: 'm***@lokal-app.fr',
+    })).toMatchObject({ isRightCompany: false, tag: 'WRONG' });
+
+    expect(evaluateContactDeterministic({
+      company: 'Lokal App',
+      role: 'Product Analyst',
+      companyDomain: 'getlokalapp.com',
+      candidateName: 'Jani Pasha',
+      candidateTitle: 'Co-Founder and CEO',
+      candidateCompany: 'Lokal',
+      candidateEmail: 'jani@getlokalapp.com',
+    })).toMatchObject({ isRightCompany: true, tag: 'CEO' });
+
+    expect(evaluateContactDeterministic({
+      company: 'Lokal App',
+      role: 'Backend Engineer',
+      companyDomain: 'getlokalapp.com',
+      candidateName: 'Riya CTO',
+      candidateTitle: 'Chief Technology Officer',
+      candidateCompany: 'Lokal',
+    })).toMatchObject({ isRightCompany: true, tag: 'CTO' });
+
+    expect(evaluateContactDeterministic({
+      company: 'Lokal App',
+      role: 'Backend Engineer',
+      companyDomain: 'getlokalapp.com',
+      candidateName: 'Nitesh Kumar',
+      candidateTitle: 'Senior manager - Supply',
+      candidateCompany: 'Lokal',
+    })).toMatchObject({ isRightCompany: true, tag: 'HM' });
+
+    expect(evaluateContactDeterministic({
+      company: 'Lokal App',
+      role: 'Backend Engineer',
+      companyDomain: 'getlokalapp.com',
+      candidateName: 'Priya Nair',
+      candidateTitle: 'Technical Recruiter',
+      candidateCompany: 'Lokal',
+    })).toMatchObject({ isRightCompany: true, tag: 'HR' });
   });
 });
