@@ -1,8 +1,19 @@
 import { isRoleLocal } from './email-verify';
 
-/** Public pages that commonly list contact addresses / team members. */
-export const SCAN_PATHS = ['/', '/contact', '/contact-us', '/about', '/about-us', '/team', '/careers'];
-export const MAX_PAGES = 6;
+/** Public pages that commonly list contact addresses / team members / founders. */
+export const SCAN_PATHS = [
+  '/',
+  '/contact',
+  '/contact-us',
+  '/about',
+  '/about-us',
+  '/team',
+  '/careers',
+  '/privacy',
+  '/privacy-policy',
+  '/terms',
+];
+export const MAX_PAGES = 10;
 export const MAX_PAGE_BYTES = 1_500_000;
 
 const EMAIL_IN_TEXT = /[a-z0-9._%+-]{1,64}@(?:[a-z0-9-]+\.)+[a-z]{2,}/gi;
@@ -178,6 +189,116 @@ export function matchSiteEvidence(
     }
   }
   return null;
+}
+
+export interface FounderMention {
+  name: string;
+  title: string;
+}
+
+const INVESTOR_CONTEXT_RE = /\b(?:backed by|invested by|investor|angel|advisor|stalwarts? like|co-?founder (?:at|of) (?!the company|our))\b/i;
+
+/**
+ * Extracts founder/CEO/CTO names mentioned inside prose paragraphs (e.g.
+ * "It was started in June 2018 by IITian's Jani Pasha and Vipul Chaudhary" or
+ * "Founded by Alice Smith and Bob Jones" or "Jane Doe, Co-Founder & CEO").
+ * Skips investor/external-company mentions like "Kevin Lin who is the co-founder at Twitch".
+ */
+export function extractFoundersFromText(html: string): FounderMention[] {
+  const plain = stripTags(html)
+    .replace(/&#8217;|&rsquo;|&#39;|&apos;/gi, "'")
+    .replace(/&#8220;|&#8221;|&ldquo;|&rdquo;/gi, '"')
+    .replace(/\s+/g, ' ');
+  const found = new Map<string, FounderMention>();
+  const add = (rawName: string, title: string, around = '') => {
+    const cleaned = rawName.replace(/\s+/g, ' ').trim();
+    const person = toPerson(cleaned);
+    if (!person) return;
+    if (INVESTOR_CONTEXT_RE.test(around)) return;
+    const key = `${person.first} ${person.last}`.toLowerCase();
+    if (!found.has(key)) found.set(key, { name: `${person.first} ${person.last}`, title });
+  };
+
+  const sentenceBefore = (idx: number, maxBack = 55) => {
+    const slice = plain.slice(Math.max(0, idx - maxBack), idx);
+    const lastBreak = Math.max(slice.lastIndexOf('.'), slice.lastIndexOf('!'), slice.lastIndexOf('?'));
+    return lastBreak >= 0 ? slice.slice(lastBreak + 1) : slice;
+  };
+
+  const nameGroup = "([A-Z][a-z]{1,20}\\s+[A-Z][a-z]{1,25})";
+  const pairRe = new RegExp(
+    `\\b(?:[Cc]o-?[Ff]ounded|[Ff]ounded|[Ss]tarted|[Bb]uilt|[Ll]aunched)\\b[^.!?]{0,60}\\bby\\b[^.!?]{0,40}?${nameGroup}(?:\\s*(?:,|and|&)\\s*${nameGroup})?(?:\\s*(?:,|and|&)\\s*${nameGroup})?`,
+    'g',
+  );
+  for (const m of plain.matchAll(pairRe)) {
+    const around = sentenceBefore(m.index ?? 0, 50) + ' ' + m[0].slice(0, 15);
+    for (const grp of [m[1], m[2], m[3]]) {
+      if (grp) add(grp, 'Founder', around);
+    }
+  }
+
+  const roleWord =
+    '(?:[Cc]o-?\\s?[Ff]ounder|[Ff]ounder|CEO|CTO|CPO|CHRO|COO|Chief\\s+(?:Executive|Technology|People|Product)\\s+Officer|VP\\s+(?:of\\s+)?(?:Engineering|People|Talent|HR|Product)|Head\\s+of\\s+(?:People|HR|Talent|Engineering|Product|Hiring)|(?:Technical|Tech)\\s+(?:HR|Recruiter)|Talent\\s+(?:Acquisition|Lead|Partner)|HR\\s+(?:Lead|Manager|Head)|Hiring\\s+Manager)';
+  // Case-sensitive for names so lowercase prose never triggers false positives.
+  const afterTitleRe = new RegExp(
+    `${nameGroup}\\s*(?:,|\\(|-|–|—|is(?:\\s+the)?|serves as)\\s*(${roleWord}(?:\\s*(?:&|and|/)\\s*(?:${roleWord}|COO))?)\\b`,
+    'g',
+  );
+  for (const m of plain.matchAll(afterTitleRe)) {
+    const rawName = m[1];
+    const role = m[2].replace(/\s+/g, ' ').trim();
+    const start = m.index ?? 0;
+    const after = plain.slice(start + m[0].length, start + m[0].length + 25);
+    const before = sentenceBefore(start, 55);
+    if (/^\s*(?:at|of)\s+[A-Z]/i.test(after)) continue;
+    add(rawName, role, before);
+  }
+
+  // "CEO Jane Doe" / "Co-Founder and CTO Bob Smith"
+  const beforeTitleRe = new RegExp(
+    `\\b(${roleWord}(?:\\s*(?:&|and|/)\\s*(?:CEO|CTO|COO))?)\\s*[:,\\-]?\\s+${nameGroup}`,
+    'g',
+  );
+  for (const m of plain.matchAll(beforeTitleRe)) {
+    const role = m[1].replace(/\s+/g, ' ').trim();
+    const start = m.index ?? 0;
+    const before = sentenceBefore(start, 55);
+    if (/\b(?:of|at)\s*$/i.test(before)) continue;
+    add(m[2], role, before);
+  }
+
+  return [...found.values()].slice(0, 6);
+}
+
+/**
+ * Extracts the company's official LinkedIn `/company/<slug>` URL from its own website HTML
+ * (footer/header social links). Scores slugs against the domain name to skip investor/partner links.
+ */
+export function extractCompanyLinkedin(html: string, domain: string): string | undefined {
+  const counts = new Map<string, { url: string; hits: number; score: number }>();
+  const base = domain.toLowerCase().split('.')[0].replace(/[^a-z0-9]/g, '');
+  const strippedBase = base.replace(/^(?:get|use|try|go|my|the)/, '');
+
+  for (const m of html.matchAll(/https?:\/\/(?:[a-z0-9-]+\.)?linkedin\.com\/company\/([a-z0-9][a-z0-9_%-]{1,80})/gi)) {
+    const slug = m[1].replace(/\/+$/, '').toLowerCase();
+    if (/^(?:unavailable|setup|admin|create|feed|sharing|showcase)$/.test(slug)) continue;
+    const url = `https://www.linkedin.com/company/${m[1].replace(/\/+$/, '')}`;
+    const compactSlug = slug.replace(/[^a-z0-9]/g, '');
+    let score = 0;
+    if (base && compactSlug === base) score = 100;
+    else if (strippedBase && strippedBase.length >= 3 && compactSlug === strippedBase) score = 95;
+    else if (base && compactSlug.includes(base)) score = 80;
+    else if (strippedBase && strippedBase.length >= 3 && compactSlug.includes(strippedBase)) score = 72;
+    else if (base && base.includes(compactSlug) && compactSlug.length >= 3) score = 60;
+    else score = 10;
+
+    const prev = counts.get(url);
+    if (prev) prev.hits += 1;
+    else counts.set(url, { url, hits: 1, score });
+  }
+  if (!counts.size) return undefined;
+  const ranked = [...counts.values()].sort((a, b) => b.score - a.score || b.hits - a.hits);
+  return ranked[0].score >= 60 || ranked.length === 1 ? ranked[0].url : undefined;
 }
 
 /** Very small robots.txt reader: is `path` allowed for generic crawlers? */

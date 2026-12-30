@@ -173,7 +173,7 @@ function mapPlatformToJobSourceType(platform: string): JobSourceType {
   return 'MANUAL';
 }
 
-function extractJsonLdJobPostings(
+export function extractJsonLdJobPostings(
   html: string,
   baseUrl: string,
   platform: string,
@@ -231,7 +231,11 @@ function extractJsonLdJobPostings(
         atsPlatform: platform.toUpperCase(),
         postedAt: typeof obj.datePosted === 'string' ? obj.datePosted : undefined,
         expiresAt: typeof obj.validThrough === 'string' ? obj.validThrough : undefined,
-        metadata: { syncedVia: 'jsonld', platform },
+        metadata: {
+          syncedVia: 'jsonld', platform,
+          ...(typeof org?.name === 'string' && { declaredEmployer: org.name }),
+          ...(typeof org?.sameAs === 'string' || Array.isArray(org?.sameAs) ? { employerLinks: org.sameAs } : {}),
+        },
       });
     }
   };
@@ -646,7 +650,7 @@ export class JobSourcesService {
     );
   }
 
-  private extractHtmlJobLinks(html: string, baseUrl: string, platform: string): JobDetails[] {
+  extractHtmlJobLinks(html: string, baseUrl: string, platform: string): JobDetails[] {
     const parsedBase = new URL(baseUrl);
     const hostCompany = parsedBase.hostname.replace(/^www\./, '').split('.')[0];
     const results: JobDetails[] = [];

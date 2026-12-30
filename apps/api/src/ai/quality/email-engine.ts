@@ -21,6 +21,8 @@ export interface OutreachInput {
   /** Tone picked for this one message. Anything but the default wins over the saved writing voice. */
   tone?: 'professional' | 'friendly' | 'concise';
   recruiterName?: string;
+  recipientRole?: string;
+  applicationUrl?: string;
   company?: string;
   roleTitle?: string;
   /** Untrusted JD / post text, already sanitized by the caller or sanitized here. */
@@ -57,7 +59,7 @@ export interface OutreachEngineContext {
 
 const INTENT_GUIDE: Record<EmailIntent, string> = {
   COLD: 'First contact. Name the role and connect one specific detail of the work to the strongest relevant project or result. End with a single low-pressure question. Skip generic praise, a biography, and unsupported claims about the company.',
-  REFERRAL: 'Asking for a referral or an intro. Respect their time: open with what you are applying for, list 1-2 short separate bullet points ("• ") for the closest experience or project proof (never cram them into one paragraph), make it easy to say yes or no, and offer to send a two-line blurb they can forward.',
+  REFERRAL: 'Name the exact posting and company. Give one or two specific, separate examples tied to a hiring requirement. Use the recipient’s confirmed role only to explain why you chose to contact them. Ask if referrals are open and whether they would be comfortable passing the candidate along. Make the request quick to answer and easy to decline.',
   FOLLOW_UP: 'Follow-up to an earlier message or application with no reply yet. Short and polite, add ONE new useful detail (a relevant real achievement), restate the ask lightly. No guilt-tripping.',
   THANK_YOU: 'Thank-you after an interview or call. Thank them for something specific ONLY if the context or chat provides it (never invent details of the conversation), reinforce fit in one sentence, and say you are keen to continue.',
   REPLY: 'Reply to the latest message in RecentChat. Answer what they asked first, then add at most one relevant fact. If they ask for something the data does not contain (salary, dates, availability), say you will confirm it; never guess. Keep it short and natural.',
@@ -98,6 +100,8 @@ const firstNameOf = (name?: string) =>
 export interface TemplateVars {
   recruiter_name?: string;
   recruiter_first_name?: string;
+  recipient_role?: string;
+  application_url?: string;
   company?: string;
   role?: string;
   target?: string;
@@ -125,6 +129,8 @@ export interface TemplateVars {
 export const TEMPLATE_VARIABLES = [
   'recruiter_first_name',
   'recruiter_name',
+  'recipient_role',
+  'application_url',
   'company',
   'role',
   'target',
@@ -153,6 +159,8 @@ const OPTIONAL_TEMPLATE_VARS = new Set<string>([
   'relevant_examples',
   'recruiter_first_name',
   'recruiter_name',
+  'recipient_role',
+  'application_url',
   'top_experience',
   'top_project',
   'top_skills',
@@ -213,11 +221,43 @@ export const STARTER_OUTREACH_TEMPLATES: StarterOutreachTemplate[] = [
   },
   {
     id: 'starter-referral-email',
-    name: 'Referral request',
+    name: 'Referral request · Role & JD fit',
     channel: 'EMAIL',
     intent: 'REFERRAL',
-    subject: 'Referral question about {{target}}',
-    body: "Hi {{recruiter_first_name}},\n\nI'm interested in {{opportunity}}.\n\n{{top_match}}\n\n{{resume_note}}\n\nIf my background looks relevant, would you feel comfortable referring me?\n\nThanks,\n{{signature}}",
+    subject: 'Quick referral question — {{target}}',
+    body: "Hi {{recruiter_first_name}},\n\nI'm applying for {{opportunity}} and wanted to reach out directly because of your perspective as {{recipient_role}}.\n\n• {{top_experience}}\n• {{top_project}}\n\n{{application_url}}\n{{resume_note}}\n\nIf referrals are open and my background looks like a fit, would you feel comfortable referring me? No worries at all if not — I can also send a 2-line summary you can forward.\n\nThanks,\n{{signature}}",
+  },
+  {
+    id: 'starter-cold-cto-ceo',
+    name: 'CTO / CEO / Founder · Startup application',
+    channel: 'EMAIL',
+    intent: 'COLD',
+    subject: '{{role_subject}}',
+    body: "Hi {{recruiter_first_name}},\n\nI'm applying for {{opportunity}} and wanted to share a brief note directly.\n\n{{relevant_examples}}\n\n{{application_url}}\n{{resume_note}}\n\nIf this aligns with what you're hiring for right now, would you be open to a quick 10-minute chat?\n\nBest,\n{{signature}}",
+  },
+  {
+    id: 'starter-referral-product',
+    name: 'Referral · Product & Analytics roles',
+    channel: 'EMAIL',
+    intent: 'REFERRAL',
+    subject: 'Referral for {{target}} — metrics & product work',
+    body: "Hi {{recruiter_first_name}},\n\nI'm applying for {{opportunity}} and reached out because of your work as {{recipient_role}}.\n\n• {{top_experience}}\n• {{top_project}}\n\n{{top_skills}}\n{{application_url}}\n{{resume_note}}\n\nIf referrals are open, would you feel comfortable putting my profile forward? Happy to share a crisp 2-line blurb so it takes under a minute.\n\nThanks,\n{{signature}}",
+  },
+  {
+    id: 'starter-referral-engineering',
+    name: 'Referral · Software / Full-Stack / Backend',
+    channel: 'EMAIL',
+    intent: 'REFERRAL',
+    subject: 'Referral request: {{target}}',
+    body: "Hi {{recruiter_first_name}},\n\nI'm applying for {{opportunity}} and noticed your role as {{recipient_role}}.\n\n• {{top_project}}\n• {{top_experience}}\n\n{{top_skills}}\n{{application_url}}\n{{resume_note}}\n\nIf you're comfortable referring someone based on this work, I'd really appreciate it — totally understand if not.\n\nBest,\n{{signature}}",
+  },
+  {
+    id: 'starter-referral-ai-data',
+    name: 'Referral · AI / ML / Data roles',
+    channel: 'EMAIL',
+    intent: 'REFERRAL',
+    subject: 'Referral for {{target}}',
+    body: "Hi {{recruiter_first_name}},\n\nI'm applying for {{opportunity}} and reached out because of your background as {{recipient_role}}.\n\n• {{top_project}}\n• {{top_experience}}\n\n{{top_skills}}\n{{application_url}}\n{{resume_note}}\n\nIf referrals are open for this opening, would you feel comfortable passing my profile along? Happy to keep it effortless with a short blurb.\n\nThanks,\n{{signature}}",
   },
   {
     id: 'starter-cold-speculative',
@@ -258,7 +298,16 @@ export const STARTER_OUTREACH_TEMPLATES: StarterOutreachTemplate[] = [
     intent: 'COLD',
     variant: 'note',
     subject: '',
-    body: "Hi {{recruiter_first_name}}, I'm interested in {{opportunity}}. Would you be open to connecting?",
+    body: "Hi {{recruiter_first_name}}, applying for {{opportunity}} ({{top_skills}}). Would love to connect!",
+  },
+  {
+    id: 'starter-linkedin-referral-note',
+    name: 'LinkedIn connection note · Referral',
+    channel: 'LINKEDIN',
+    intent: 'REFERRAL',
+    variant: 'note',
+    subject: '',
+    body: "Hi {{recruiter_first_name}}, exploring {{opportunity}} — {{top_skills}}. Open to connecting?",
   },
   {
     id: 'starter-linkedin-dm',
@@ -290,7 +339,7 @@ export const STARTER_OUTREACH_TEMPLATES: StarterOutreachTemplate[] = [
     channel: 'LINKEDIN',
     intent: 'REFERRAL',
     subject: '',
-    body: "Hi {{recruiter_first_name}},\n\nI'm interested in {{opportunity}}.\n\n{{linkedin_evidence}}\n\nWould you be comfortable referring me?\n\n{{my_first_name}}",
+    body: "Hi {{recruiter_first_name}},\n\nI'm applying for {{opportunity}} and saw you work on the team as {{recipient_role}}.\n\n{{linkedin_evidence}}\n\nIf referrals are open, would you feel comfortable putting my profile forward? Happy to share my resume and a 2-line blurb.\n\n{{my_first_name}}",
   },
 ];
 
@@ -508,7 +557,7 @@ function buildPrompt(input: OutreachInput, ctx: OutreachEngineContext, rel: Rele
     `CANDIDATE:\n${renderCandidate(ctx, rel.matched)}`,
     rel.facts.length ? `FACTS (most relevant to this job first):\n${renderFactLines(rel.facts)}` : '',
     first ? `Greet the recruiter as "Hi ${first},".` : 'Greet with "Hi,".',
-    `Recruiter: ${JSON.stringify({ name: input.recruiterName || null, company: input.company || null, role: input.roleTitle || null })}`,
+    `Recipient and opportunity: ${JSON.stringify({ name: input.recruiterName || null, company: input.company || null, role: input.roleTitle || null, recipientTitle: input.recipientRole || null, applicationLink: input.channel === 'EMAIL' ? input.applicationUrl || null : null })}`,
     rel.matched.length ? `The job asks for these and the candidate has them: ${rel.matched.join(', ')}` : '',
     rel.missing.length ? `The job names these but the candidate has NOT listed them, so do not mention them: ${rel.missing.join(', ')}` : '',
     rel.context ? wrapUntrusted(input.contextKind === 'POST' ? 'recruiter_post' : 'job_description', rel.context, 3500) : '',
@@ -610,6 +659,8 @@ function templateVars(input: OutreachInput, { profile, bank }: Pick<OutreachEngi
   return {
     recruiter_name: input.recruiterName,
     recruiter_first_name: firstNameOf(input.recruiterName),
+    recipient_role: input.recipientRole,
+    application_url: input.channel === 'EMAIL' ? input.applicationUrl : undefined,
     company: input.company,
     role: input.roleTitle,
     target: target.length > 150 ? role || 'open roles' : target,

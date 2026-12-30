@@ -64,6 +64,26 @@ Best regards,
 Arjun Rao`;
 
 describe('templates', () => {
+  it('preserves a custom referral template while filling the recipient role and the application link', () => {
+    const result = renderOutreachTemplate({
+      ...base,
+      intent: 'REFERRAL',
+      recipientRole: 'Payments Engineer',
+      applicationUrl: 'https://jobs.example.org/backend',
+      attachResume: false,
+      template: {
+        mode: 'asis',
+        subject: 'Question about {{role}}',
+        body: 'Hi {{recruiter_first_name}},\n\nI saw that you are a {{recipient_role}} at {{company}}.\n\nWould you consider referring me for this opening?\n\n{{application_url}}',
+      },
+    }, { profile, bank });
+    expect(result.draft).toMatchObject({
+      subject: 'Question about Backend Engineer',
+      body: 'Hi Priya,\n\nI saw that you are a Payments Engineer at Northwind.\n\nWould you consider referring me for this opening?\n\nhttps://jobs.example.org/backend',
+      mode: 'template-filled',
+    });
+  });
+
   it('fills variables and tidies a missing recruiter name', () => {
     expect(fillTemplate('Hi {{recruiter_first_name}}, I am {{my_name}} applying to {{company}}.', { recruiter_first_name: 'Priya', my_name: 'Arjun', company: 'Northwind' }).text).toBe('Hi Priya, I am Arjun applying to Northwind.');
     expect(fillTemplate('Hi {{recruiter_first_name}},\nHello', {}).text).toBe('Hi,\nHello');

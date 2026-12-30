@@ -34,6 +34,7 @@ export async function tryUploadGoogleFormFiles(
     coverLetter?: AutofillDocumentFile | null;
     onStatus?: (msg: string) => void;
     signal?: AbortSignal;
+    expectedOrigin?: string;
   },
 ): Promise<FillResult> {
   if (fillResult.platform !== 'GOOGLE_FORMS' || typeof chrome === 'undefined' || !chrome.scripting?.executeScript) {
@@ -83,8 +84,9 @@ export async function tryUploadGoogleFormFiles(
     const openRes = await chrome.scripting
       .executeScript({
         target: { tabId, frameIds: [0] },
-        args: [target.label, baseNameStem],
-        func: (fieldLabel: string, stem: string) => {
+        args: [target.label, baseNameStem, opts.expectedOrigin ?? ''],
+        func: (fieldLabel: string, stem: string, expectedOrigin: string) => {
+          if (expectedOrigin && location.origin !== expectedOrigin) return { state: 'card_not_found' as const };
           const norm = (s: string) => s.replace(/\s+/g, ' ').replace(/\s*\*\s*$/, '').trim().toLowerCase();
           const want = norm(fieldLabel);
           const items = Array.from(document.querySelectorAll('[role="listitem"]'));
@@ -134,6 +136,10 @@ export async function tryUploadGoogleFormFiles(
 
     while (Date.now() < deadline && !opts.signal?.aborted) {
       await delay(650);
+      if (opts.expectedOrigin) {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (!tab?.url || tab.pendingUrl || new URL(tab.url).origin !== opts.expectedOrigin) break;
+      }
 
       // Check whether the Google Form card already received the file!
       const formCheck = await chrome.scripting
@@ -169,10 +175,14 @@ export async function tryUploadGoogleFormFiles(
       const frameResults = await chrome.scripting
         .executeScript({
           target: { tabId, allFrames: true },
-          args: [safeName, mimeType, target.file.fileBase64, mark],
-          func: (fileName: string, fileMime: string, b64: string, uploadMark: string) => {
+          args: [safeName, mimeType, target.file.fileBase64, mark, opts.expectedOrigin ?? ''],
+          func: (fileName: string, fileMime: string, b64: string, uploadMark: string, expectedOrigin: string) => {
             const href = (window.location.href || '').toLowerCase();
             const isTop = window === window.top;
+            if (expectedOrigin && (isTop ? location.origin !== expectedOrigin :
+              location.protocol !== 'https:' || !['docs.google.com', 'drive.google.com', 'picker.google.com'].includes(location.hostname))) {
+              return { status: 'skip' as const };
+            }
             const looksLikePicker =
               href.includes('docs.google.com/picker') ||
               href.includes('drive.google.com') ||

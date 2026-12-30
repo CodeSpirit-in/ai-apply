@@ -26,6 +26,8 @@ export interface OutreachDraftParams {
   /** Whether the email will include the candidate's resume. */
   attachResume?: boolean;
   recruiterName?: string;
+  recipientRole?: string;
+  applicationUrl?: string;
   company?: string;
   roleTitle?: string;
   /** Job description text OR the LinkedIn post text the recruiter wrote. */

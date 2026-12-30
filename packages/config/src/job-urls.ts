@@ -32,3 +32,13 @@ export function normalizeCanonicalJobUrl(rawUrl?: string | null): string {
     return clean.split('#')[0].replace(/\/+$/, '').toLowerCase();
   }
 }
+
+export function applicationContactSearches(company: string, role: string) {
+  const linkedInPeople = 'https://www.linkedin.com/search/results/people/?keywords=';
+  return [
+    { label: 'LinkedIn company page', url: 'https://www.linkedin.com/search/results/companies/?keywords=' + encodeURIComponent(company) },
+    { label: 'LinkedIn hiring contacts', url: linkedInPeople + encodeURIComponent(`${company} recruiter OR hiring manager OR CTO OR CEO`) },
+    { label: 'LinkedIn referral contacts', url: linkedInPeople + encodeURIComponent(`${company} ${role}`) },
+    { label: 'RocketReach profiles', url: 'https://rocketreach.co/person?keyword=' + encodeURIComponent(`${company} ${role}`) },
+  ];
+}

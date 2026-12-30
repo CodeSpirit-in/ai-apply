@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
@@ -408,6 +409,9 @@ function OutreachContent() {
           Generate a cold LinkedIn message or email from your real profile + resume, matched to the job description or
           the recruiter&apos;s post. Test it on yourself first, then send via your Gmail.
         </p>
+        <Link className="mt-2 inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4" href="/outreach/application">
+          Open Career Outreach <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+        </Link>
       </div>
 
       {notice && (

@@ -11,7 +11,12 @@ import type {
   UserSettingsDto,
   UserSummary,
 } from '@applypilot/shared-types';
+import { applicationContactSearches } from '@applypilot/config';
 import { API_BASE, extensionApi, extensionFetchRaw, getTokens, saveTokens, tokenUserId } from '../lib/api';
+import { createHiringPost, hiringPostKey, linkedInPostSource, type HiringPostLink } from '../lib/hiring-post';
+import { ensureHiringPostMenu, ensureOutreachContactMenu, HIRING_POST_MENU, OUTREACH_CONTACT_MENU } from './hiring-post-menu';
+import { composeLinkedInDraftInTab, scanCareerContactsInChrome } from './career-contacts';
+import { APPLICATION_OUTREACH_PATH, contactSelectionForAccount, contactSelectionKey, parseOutreachContactSelection, type StoredContactSelection } from '../lib/outreach-contact-selection';
 import { withNativeDialogGuard } from '../lib/dialog-guard';
 import { tryUploadGoogleFormFiles } from '../lib/google-forms-upload';
 import { appendStepFill, canMapField, explainMissingAnswers, type FormMappingResult, type UnansweredField } from '../lib/form-mapping';
@@ -1007,6 +1012,82 @@ enableSidePanelByDefault();
 chrome.runtime.onInstalled.addListener(enableSidePanelByDefault);
 chrome.runtime.onStartup?.addListener(enableSidePanelByDefault);
 
+const hiringCaptureIds = new Map<number, string>();
+ensureHiringPostMenu();
+ensureOutreachContactMenu();
+chrome.runtime.onInstalled.addListener(ensureHiringPostMenu);
+chrome.runtime.onInstalled.addListener(ensureOutreachContactMenu);
+
+function isApplicationOutreachTab(raw: string | undefined): boolean {
+  try {
+    const url = new URL(raw ?? '');
+    return getAllowedWebOrigins().has(url.origin) && url.pathname === APPLICATION_OUTREACH_PATH;
+  } catch { return false; }
+}
+
+async function handOffSelectedContact(info: chrome.contextMenus.OnClickData, tab: chrome.tabs.Tab): Promise<void> {
+  if (info.frameId) return;
+  const selection = parseOutreachContactSelection(info.selectionText ?? '', info.pageUrl ?? tab.url ?? '', crypto.randomUUID());
+  if (!selection) return;
+  const { accessToken } = await getTokens();
+  const ownerId = tokenUserId(accessToken);
+  const targets = (await chrome.tabs.query({ windowId: tab.windowId })).filter((item) => isApplicationOutreachTab(item.url));
+  const existing = targets.find((item) => item.id === tab.openerTabId) ?? (targets.length === 1 ? targets[0] : undefined);
+  const destination = existing ?? await chrome.tabs.create({ url: `${WEB_URL}${APPLICATION_OUTREACH_PATH}`, windowId: tab.windowId, active: false });
+  if (destination.id == null) return;
+  const destinationId = destination.id;
+  if (ownerId) {
+    const key = contactSelectionKey(destinationId);
+    const entry: StoredContactSelection = { ownerId, selection };
+    await navigator.locks.request(key, () => chrome.storage.session.set({ [key]: entry }));
+    void chrome.tabs.sendMessage(destinationId, { type: 'OUTREACH_CONTACT_SELECTION_READY' }, { frameId: 0 }).catch(() => undefined);
+  }
+  await chrome.tabs.update(destinationId, { active: true });
+}
+
+chrome.contextMenus?.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === OUTREACH_CONTACT_MENU && tab) {
+    void handOffSelectedContact(info, tab).catch(() => undefined);
+    return;
+  }
+  if (info.menuItemId !== HIRING_POST_MENU || tab?.id == null || tab.windowId == null) return;
+  const source = linkedInPostSource(info.pageUrl || tab.url);
+  if (!source || info.frameId) return;
+  const { id: tabId, windowId } = tab;
+  const id = crypto.randomUUID();
+  hiringCaptureIds.set(windowId, id);
+  // Opening the panel must take place in the menu click's user gesture.
+  void chrome.sidePanel.open({ windowId }).catch(() => undefined);
+
+  void (async () => {
+    const [{ accessToken }, captured] = await Promise.all([
+      getTokens(),
+      info.selectionText ? chrome.scripting.executeScript({
+        target: { tabId },
+        args: [source.origin, source.pathname],
+        func: (origin, pathname) => window.location.origin === origin && window.location.pathname === pathname
+          ? window.__apLinkedIn?.hiringPost?.() ?? null : null,
+      }).then((results) => results[0]?.result).catch(() => null) : Promise.resolve(null),
+    ]);
+    const text = captured?.text || info.selectionText || '';
+    const anchors: HiringPostLink[] = [...(captured?.links ?? [])];
+    if (info.linkUrl) anchors.unshift({ url: info.linkUrl, label: 'Selected link' });
+    const post = createHiringPost(id, source, { text, links: anchors }, accessToken ? tokenUserId(accessToken) ?? undefined : undefined);
+    if (hiringCaptureIds.get(windowId) === id) await chrome.storage.session.set({ [hiringPostKey(windowId)]: post });
+  })().catch(() => undefined).finally(() => {
+    if (hiringCaptureIds.get(windowId) === id) hiringCaptureIds.delete(windowId);
+  });
+});
+
+chrome.windows.onRemoved.addListener((windowId) => {
+  hiringCaptureIds.delete(windowId);
+  void chrome.storage.session.remove(hiringPostKey(windowId)).catch(() => undefined);
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void chrome.storage.session.remove(contactSelectionKey(tabId)).catch(() => undefined);
+});
+
 /** The web app is trusted but its input is still validated: only known job types and a sane experience number. */
 function sanitizeJobFilter(raw: unknown): DiscoveryRequest['jobFilter'] {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -1036,6 +1117,106 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'PING') {
     sendResponse({ ok: true, version: chrome.runtime.getManifest().version });
     return false;
+  }
+
+  if (message?.type === 'BRIDGE_OPEN_OUTREACH_CONTACT_SEARCHES') {
+    const tab = sender.tab;
+    const tabId = tab?.id;
+    if (!isTrustedWebBridge || tabId == null || !isApplicationOutreachTab(sender.url ?? tab?.url)) return false;
+    const userId = message.payload?.userId;
+    const company = typeof message.payload?.company === 'string' ? message.payload.company.trim().slice(0, 160) : '';
+    const role = typeof message.payload?.role === 'string' ? message.payload.role.trim().slice(0, 160) : '';
+    if (!company || !role) {
+      sendResponse({ error: 'Enter the company and role before opening searches.' });
+      return false;
+    }
+    void (async () => {
+      const { accessToken } = await getTokens();
+      const owner = tokenUserId(accessToken);
+      if (!owner || owner !== userId) return { error: 'Sign in to the same JobSpirit account in Chrome and on this page.' };
+      const searches = applicationContactSearches(company, role);
+      const opened = await Promise.allSettled(searches.map(({ url }) => chrome.tabs.create({
+        url, active: false, openerTabId: tabId, windowId: tab?.windowId,
+      })));
+      return { opened: opened.filter((result) => result.status === 'fulfilled').length };
+    })().then(sendResponse, () => sendResponse({ error: 'Could not open the contact searches.' }));
+    return true;
+  }
+
+  if (message?.type === 'BRIDGE_SCAN_CAREER_CONTACTS') {
+    const tab = sender.tab;
+    const tabId = tab?.id;
+    if (!isTrustedWebBridge || tabId == null || !isApplicationOutreachTab(sender.url ?? tab?.url)) return false;
+    const userId = message.payload?.userId;
+    const company = typeof message.payload?.company === 'string' ? message.payload.company.trim().slice(0, 160) : '';
+    const role = typeof message.payload?.role === 'string' ? message.payload.role.trim().slice(0, 160) : '';
+    const companyLinkedin = typeof message.payload?.companyLinkedin === 'string' ? message.payload.companyLinkedin.trim().slice(0, 300) : undefined;
+    const companyWebsite = typeof message.payload?.companyWebsite === 'string' ? message.payload.companyWebsite.trim().slice(0, 300) : undefined;
+    const companyDomain = typeof message.payload?.companyDomain === 'string' ? message.payload.companyDomain.trim().slice(0, 200) : undefined;
+    const hiringQuery = typeof message.payload?.hiringQuery === 'string' ? message.payload.hiringQuery.trim().slice(0, 120) : undefined;
+    const referralQuery = typeof message.payload?.referralQuery === 'string' ? message.payload.referralQuery.trim().slice(0, 120) : undefined;
+    if (!company || !role) {
+      sendResponse({ error: 'Enter the company and role before scanning contacts.' });
+      return false;
+    }
+    void (async () => {
+      const { accessToken } = await getTokens();
+      const owner = tokenUserId(accessToken);
+      if (!owner || owner !== userId) return { error: 'Sign in to the same JobSpirit account in Chrome and on this page.' };
+      return scanCareerContactsInChrome({
+        company,
+        role,
+        companyLinkedin,
+        companyWebsite,
+        companyDomain,
+        hiringQuery,
+        referralQuery,
+        openerTabId: tabId,
+        windowId: tab?.windowId,
+      });
+    })().then(sendResponse, (err: unknown) =>
+      sendResponse({ error: err instanceof Error ? err.message : 'Chrome contact scan failed.' }),
+    );
+    return true;
+  }
+
+  if (message?.type === 'BRIDGE_COMPOSE_LINKEDIN_DRAFT') {
+    const tab = sender.tab;
+    const tabId = tab?.id;
+    if (!isTrustedWebBridge || tabId == null || !isApplicationOutreachTab(sender.url ?? tab?.url)) return false;
+    const userId = message.payload?.userId;
+    const linkedinUrl = typeof message.payload?.linkedinUrl === 'string' ? message.payload.linkedinUrl.trim().slice(0, 400) : '';
+    const text = typeof message.payload?.text === 'string' ? message.payload.text.slice(0, 1200) : '';
+    if (!linkedinUrl || !text.trim()) {
+      sendResponse({ error: 'LinkedIn profile link and message text are required.' });
+      return false;
+    }
+    void (async () => {
+      const { accessToken } = await getTokens();
+      const owner = tokenUserId(accessToken);
+      if (!owner || owner !== userId) return { error: 'Sign in to the same JobSpirit account in Chrome and on this page.' };
+      return composeLinkedInDraftInTab({ linkedinUrl, text, openerTabId: tabId, windowId: tab?.windowId });
+    })().then(sendResponse, (err: unknown) =>
+      sendResponse({ error: err instanceof Error ? err.message : 'Could not open LinkedIn composer.' }),
+    );
+    return true;
+  }
+
+  if (message?.type === 'BRIDGE_GET_OUTREACH_CONTACT_SELECTION' || message?.type === 'BRIDGE_DISMISS_OUTREACH_CONTACT_SELECTION') {
+    const tabId = sender.tab?.id;
+    if (!isTrustedWebBridge || tabId == null || !isApplicationOutreachTab(sender.url ?? sender.tab?.url)) return false;
+    const key = contactSelectionKey(tabId);
+    const dismiss = message.type === 'BRIDGE_DISMISS_OUTREACH_CONTACT_SELECTION';
+    void navigator.locks.request(key, async () => {
+      const [{ accessToken }, stored] = await Promise.all([getTokens(), chrome.storage.session.get(key)]);
+      const selection = contactSelectionForAccount(stored[key] as StoredContactSelection | undefined, tokenUserId(accessToken), message.payload?.userId);
+      if (dismiss) {
+        if (selection && selection.id === message.payload?.id) await chrome.storage.session.remove(key);
+        return { selection: null };
+      }
+      return { selection };
+    }).then(sendResponse, () => sendResponse({ selection: null }));
+    return true;
   }
 
   if (message?.type === 'BRIDGE_PING') {

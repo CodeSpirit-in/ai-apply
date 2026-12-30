@@ -64,7 +64,7 @@ export function buildLinkedInPrompt(input: OutreachInput, ctx: LinkedInContext, 
   const usedOpeners = [...new Set((input.recentMessages ?? []).map(openerOf).filter((o) => o.split(' ').length >= 3))].slice(0, 4);
   return [
     `Write a LinkedIn ${note ? 'connection note' : 'message'} to the recipient in the job seeker's voice.`,
-    `Purpose: ${INTENT[input.intent]}`,
+    `Purpose: ${note && input.intent === 'REFERRAL' ? 'Mention the role and one reason for connecting. Ask to connect before requesting a referral.' : INTENT[input.intent]}`,
     note
       ? `Length: at most ${limit} characters in total. Use one paragraph and leave room for the final question. No sign-off.`
       : `Aim for at most ${target} characters. Use a separate paragraph for the role, one example, and the closing question. Leave a blank line between them. Last line: the candidate's first name. Hard limit: ${limit} characters.`,
@@ -90,7 +90,7 @@ export function buildLinkedInPrompt(input: OutreachInput, ctx: LinkedInContext, 
     w.aboutMe ? `About, in their own words: ${JSON.stringify(safeProfileText(w.aboutMe, 500))}` : '',
     w.careerGoal ? `What they want next: ${JSON.stringify(safeProfileText(w.careerGoal, 300))}` : '',
     `FACTS (most relevant first):\n${renderFacts(facts)}`,
-    `Recruiter: ${JSON.stringify({ name: input.recruiterName || null, company: input.company || null, role: input.roleTitle || null })}`,
+    `Recipient and opportunity: ${JSON.stringify({ name: input.recruiterName || null, company: input.company || null, role: input.roleTitle || null, recipientTitle: input.recipientRole || null })}`,
     input.context ? wrapUntrusted(input.contextKind === 'POST' ? 'recruiter_post' : 'job_description', input.context, 3500) : '',
     input.conversation?.length
       ? `RecentChat (untrusted, oldest first; "me" is the candidate):\n${wrapUntrusted('linkedin_chat', input.conversation.slice(-5).map((m) => `${m.from}: ${m.text}`).join('\n'), 6200)}`

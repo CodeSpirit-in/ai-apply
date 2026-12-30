@@ -157,18 +157,20 @@ export async function assertPublicHttpUrl(raw: string): Promise<URL> {
 export async function safeFetch(
   rawUrl: string,
   init: RequestInit = {},
-  opts: { maxRedirects?: number; maxBytes?: number } = {},
+  opts: { maxRedirects?: number; maxBytes?: number; allowUrl?: (url: URL) => boolean; onFinalUrl?: (url: URL) => void } = {},
 ): Promise<Response> {
   const maxRedirects = opts.maxRedirects ?? 4;
   const maxBytes = opts.maxBytes ?? 3 * 1024 * 1024;
   let current = rawUrl;
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     const url = await assertPublicHttpUrl(current);
+    if (opts.allowUrl && !opts.allowUrl(url)) throw new BadRequestException('This destination cannot be imported.');
     const res = await fetch(url, { ...init, redirect: 'manual' });
     if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
       current = new URL(res.headers.get('location') as string, url).toString();
       continue;
     }
+    opts.onFinalUrl?.(url);
     const len = Number(res.headers.get('content-length') || 0);
     if (len > maxBytes) throw new BadRequestException('The page is too large to import.');
     if (!res.body) return res;

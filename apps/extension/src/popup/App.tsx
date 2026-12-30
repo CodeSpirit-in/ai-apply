@@ -52,6 +52,8 @@ import { tryUploadGoogleFormFiles } from '../lib/google-forms-upload';
 import { appendStepFill, canMapField, explainMissingAnswers, type FormMappingResult, type UnansweredField } from '../lib/form-mapping';
 import { applicationSubmitBlocker, submitPageRequest, type ApplicationStepStatus } from '../lib/application-submit';
 import { OutreachScreen, type ChatInfo, type ComposeOutcome } from './OutreachScreen';
+import { HiringPostScreen } from './HiringPostScreen';
+import { canUseApplicationPreview, createHiringPost, hiringPostKey, linkedInPostSource, type ApplicationPreview, type HiringPost, type HiringPostSelection } from '../lib/hiring-post';
 
 type Screen =
   | 'LOGIN'
@@ -61,6 +63,7 @@ type Screen =
   | 'AUTOFILL_ASSISTANT'
   | 'AI_QA'
   | 'OUTREACH'
+  | 'HIRING_POST'
   | 'REVIEW'
   | 'COMPLETED'
   | 'UNSUPPORTED';
@@ -73,6 +76,33 @@ interface InspectResponse {
   url?: string;
   jobDetails?: JobDetails;
   formSchema?: FormSchema;
+}
+
+interface FormRunContext {
+  tabId: number;
+  preview?: ApplicationPreview;
+  origin?: string;
+  inspection: InspectResponse | null;
+  job: JobDto | null;
+}
+
+const APPLICATION_MOVED = 'The application moved to a different website. Review the destination before continuing.';
+
+function saveInspectedJob(details: JobDetails, platform: ATSPlatform): Promise<JobDto> {
+  return extensionApi<JobDto>('/jobs', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...details,
+      title: (details.title || 'Application Form').slice(0, 240),
+      companyName: (details.companyName || 'Company').slice(0, 190),
+      description: details.description && details.description.trim().length >= 2
+        ? details.description : `Job imported from ${details.applicationUrl}`,
+      location: details.location?.slice(0, 190),
+      atsPlatform: platform,
+      expiresAt: details.expiresAt ?? undefined,
+      capturedViaExtension: true,
+    }),
+  });
 }
 
 /** Read while React is still starting, so the first paint can already show the workspace. */
@@ -163,6 +193,7 @@ export function App() {
   const [autoSubmitEnabled, setAutoSubmitEnabled] = useState(false);
   const [autoSubmitNeedsReview, setAutoSubmitNeedsReview] = useState(true);
   const applicationTabRef = useRef<number | null>(null);
+  const applicationOriginRef = useRef<string | undefined>(undefined);
   const [openReviewKey, setOpenReviewKey] = useState<string | null>(null);
   const [reviewDrafts, setReviewDrafts] = useState<Record<string, string>>({});
   const [savingReviewKey, setSavingReviewKey] = useState<string | null>(null);
@@ -403,6 +434,7 @@ export function App() {
     setAiAnswerResult(null);
     setAiQuestion('');
     setSubmissionMessage('');
+    setPostEmailNotice('');
     setError(null);
     setStatusLog('');
     setVerificationTab(null);
@@ -763,6 +795,7 @@ export function App() {
 
   const inspectActiveTab = async () => {
     const session = sessionRef.current;
+    setPostEmailNotice('');
     setError(null);
     setBusy(true);
     try {
@@ -797,27 +830,10 @@ export function App() {
       setSavingJob(true);
       setScreen('JOB_DETECTED');
 
-      // Normalize & store job in backend
-      const safeJobPayload = {
-        ...res.jobDetails,
-        title: (res.jobDetails.title || 'Application Form').slice(0, 240),
-        companyName: (res.jobDetails.companyName || 'Company').slice(0, 190),
-        description:
-          res.jobDetails.description && res.jobDetails.description.trim().length >= 2
-            ? res.jobDetails.description
-            : `Job imported from ${res.jobDetails.applicationUrl}`,
-        location: res.jobDetails.location ? res.jobDetails.location.slice(0, 190) : undefined,
-        atsPlatform: res.platform,
-        expiresAt: res.jobDetails.expiresAt ?? undefined,
-        capturedViaExtension: true,
-      };
       // Persist the job in the backend when permitted; if POST /jobs returns 404/conflict (e.g. generic URL
       // collision), keep the user on JOB_DETECTED so they can still autofill the open form immediately.
       try {
-        const job = await extensionApi<JobDto>('/jobs', {
-          method: 'POST',
-          body: JSON.stringify(safeJobPayload),
-        });
+        const job = await saveInspectedJob(res.jobDetails, res.platform);
         if (session !== sessionRef.current) return;
         setSavedJob(job);
       } catch (saveErr) {
@@ -867,7 +883,66 @@ export function App() {
   const [verificationTab, setVerificationTab] = useState<VerificationTab | null>(null);
   const [verificationAnnouncement, setVerificationAnnouncement] = useState('');
   const [screenAnnouncement, setScreenAnnouncement] = useState('');
+  const detectedVerification = inspected?.formSchema?.hasCaptcha === true;
+  const reviewHasVerificationWarning = fillResult?.warnings.some(
+    (warning) => /\bcaptcha\b|\bverification detected\b|\bcomplete (?:the )?verification\b/i.test(warning),
+  ) ?? false;
   const [windowId, setWindowId] = useState<number | null>(null);
+  const [hiringPost, setHiringPost] = useState<HiringPost | null>(null);
+  const [postEmailNotice, setPostEmailNotice] = useState('');
+  const openedHiringPost = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (windowId == null) return;
+    const key = hiringPostKey(windowId);
+    let changed = false;
+    let mounted = true;
+    const onChanged: Parameters<typeof chrome.storage.onChanged.addListener>[0] = (changes, area) => {
+      if (area !== 'session' || !changes[key]) return;
+      changed = true;
+      setHiringPost((changes[key].newValue as HiringPost | undefined) ?? null);
+    };
+    chrome.storage.onChanged.addListener(onChanged);
+    void chrome.storage.session.get(key).then((saved) => {
+      if (mounted && !changed) setHiringPost((saved[key] as HiringPost | undefined) ?? null);
+    }).catch(() => undefined);
+    return () => {
+      mounted = false;
+      chrome.storage.onChanged.removeListener(onChanged);
+    };
+  }, [windowId]);
+
+  const currentHiringPost = hiringPost && user && (!hiringPost.userId || hiringPost.userId === user.id) ? hiringPost : null;
+  useEffect(() => {
+    if (!currentHiringPost || checkingAuth || busy || openedHiringPost.current === currentHiringPost.id) return;
+    openedHiringPost.current = currentHiringPost.id;
+    setPostEmailNotice('');
+    setError(null);
+    setStatusLog('');
+    setScreen('HIRING_POST');
+  }, [currentHiringPost, checkingAuth, busy]);
+
+  const captureHighlightedHiringPost = async () => {
+    const session = sessionRef.current;
+    setBusy(true);
+    setError(null);
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const source = linkedInPostSource(tab?.url);
+      if (tab?.id == null || !source) throw new Error('Open a LinkedIn post in the active tab and highlight its text first.');
+      const selection = await linkedInCall<HiringPostSelection | null>(tab.id, 'hiringPost');
+      if (!selection?.text) throw new Error('Highlight the post text, including the Apply link or email, then click Apply from LinkedIn selection.');
+      if ((await chrome.tabs.get(tab.id)).url !== tab.url) throw new Error('The LinkedIn tab changed. Highlight the post again.');
+      if (session !== sessionRef.current) return;
+      const post = createHiringPost(crypto.randomUUID(), source, selection, user?.id);
+      setHiringPost(post);
+      void chrome.storage.session.set({ [hiringPostKey(tab.windowId)]: post }).catch(() => undefined);
+    } catch (err) {
+      if (session === sessionRef.current) setError(err instanceof Error ? err.message : 'Could not read the highlighted post.');
+    } finally {
+      if (session === sessionRef.current) setBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!verificationTab) return;
@@ -883,12 +958,17 @@ export function App() {
     const labels: Record<Screen, string> = {
       LOGIN: 'Sign in screen',
       DASHBOARD: 'Dashboard',
-      JOB_DETECTED: 'Job detected',
+      JOB_DETECTED: detectedVerification
+        ? 'Job detected. Verification required. Open Verification help for accessible options.'
+        : 'Job detected',
       MATCH_DETAILS: 'Match score details',
       AUTOFILL_ASSISTANT: 'Review AI answers',
       AI_QA: 'Ask AI',
       OUTREACH: 'Recruiter outreach',
-      REVIEW: 'Review before you submit',
+      HIRING_POST: 'Apply from LinkedIn post',
+      REVIEW: reviewHasVerificationWarning
+        ? 'Review before you submit. Verification help is available.'
+        : 'Review before you submit',
       COMPLETED: 'Application complete',
       UNSUPPORTED: 'Form not detected',
     };
@@ -903,7 +983,7 @@ export function App() {
       }
     }, 0);
     return () => window.clearTimeout(id);
-  }, [screen, checkingAuth, verificationTab]);
+  }, [screen, checkingAuth, verificationTab, detectedVerification, reviewHasVerificationWarning]);
 
   useEffect(() => {
     chrome.windows?.getCurrent((w) => {
@@ -911,12 +991,19 @@ export function App() {
     });
   }, []);
 
-  const rawSendTopFrame = <T,>(tabId: number, payload: { type: string }): Promise<T> =>
-    withTimeout(
-      chrome.tabs.sendMessage(tabId, payload, { frameId: 0 }) as Promise<T>,
+  const rawSendTopFrame = async <T,>(tabId: number, payload: { type: string; expectedOrigin?: unknown }): Promise<T> => {
+    if (typeof payload.expectedOrigin === 'string') {
+      const tab = await chrome.tabs.get(tabId);
+      if (!tab.url || tab.pendingUrl || new URL(tab.url).origin !== payload.expectedOrigin) throw new Error(APPLICATION_MOVED);
+    }
+    const result = await withTimeout(
+      chrome.tabs.sendMessage(tabId, payload, { frameId: 0 }) as Promise<T & { applicationMoved?: boolean }>,
       payload.type === 'AUTOFILL_PAGE' ? 120_000 : 45_000,
       'Page response timed out. Refresh the tab and try again.',
     );
+    if (result?.applicationMoved) throw new Error(APPLICATION_MOVED);
+    return result;
+  };
 
   const sendTabMessage = async <T,>(tabId: number, payload: { type: string; [key: string]: unknown }): Promise<T> => {
     try {
@@ -1086,13 +1173,14 @@ export function App() {
     }
   };
 
-  const ensureFormOpenAndReady = async (tabId: number, platform?: ATSPlatform, signal?: AbortSignal): Promise<void> => {
+  const ensureFormOpenAndReady = async (tabId: number, platform?: ATSPlatform, signal?: AbortSignal, expectedOrigin?: string): Promise<void> => {
     const res = await openApplicationForm(tabId, {
       platform,
       signal,
-      onVerification: (documentUrl) => awaitApplicantVerification({ tabId, documentUrl }, signal, false),
+      onVerification: (documentUrl) => expectedOrigin && new URL(documentUrl).origin !== expectedOrigin
+        ? Promise.resolve(false) : awaitApplicantVerification({ tabId, documentUrl }, signal, false),
       trigger: async () => {
-        const result = await sendTabMessage<{ triggered: boolean; navigated?: boolean; error?: string }>(tabId, { type: 'TRIGGER_APPLY', platform });
+        const result = await sendTabMessage<{ triggered: boolean; navigated?: boolean; error?: string }>(tabId, { type: 'TRIGGER_APPLY', platform, expectedOrigin });
         return { ...result, triggered: Boolean(result.triggered || result.navigated) };
       },
       onStage: (stage) =>
@@ -1127,7 +1215,7 @@ export function App() {
     signal?: AbortSignal,
     /** Runs alongside the AI call. With it, a failed AI call is returned as `aiError` instead of thrown. */
     whileMapping?: (schema: FormSchema) => Promise<void>,
-    pinnedTabId?: number,
+    runContext?: FormRunContext,
   ): Promise<{
     schema: FormSchema;
     mappedAnswers: Record<string, string>;
@@ -1135,11 +1223,13 @@ export function App() {
     supportsAutoSubmit?: boolean;
     aiError?: string;
   }> => {
-    const tabId = pinnedTabId ?? (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id;
+    const tabId = runContext?.tabId ?? (await chrome.tabs.query({ active: true, currentWindow: true }))[0]?.id;
     if (tabId == null) throw new Error('No active tab');
+    const runInspection = runContext ? runContext.inspection : inspected;
+    const runJob = runContext ? runContext.job : savedJob;
 
     if (ensureOpen) {
-      await ensureFormOpenAndReady(tabId, inspected?.platform, signal);
+      await ensureFormOpenAndReady(tabId, runInspection?.platform, signal, runContext?.origin);
     }
 
     setStatusLog('Inspecting form fields & dropdown options...');
@@ -1147,6 +1237,7 @@ export function App() {
       type: 'INSPECT_PAGE',
       inspectOptions: true,
       prepare: false,
+      expectedOrigin: runContext?.origin,
     });
 
     const schema = deepInspect?.formSchema;
@@ -1155,7 +1246,7 @@ export function App() {
 
     const targetFields = schema.fields.filter(canMapField);
 
-    const previousFields = new Map(inspected?.formSchema?.fields.map((field) => [field.id, field]));
+    const previousFields = new Map(runInspection?.formSchema?.fields.map((field) => [field.id, field]));
     const nextAnswers: Record<string, string> = {};
     for (const field of schema.fields) {
       const previous = previousFields.get(field.id);
@@ -1178,12 +1269,12 @@ export function App() {
         body: JSON.stringify({
           profileId: selectedProfileId,
           resumeId: overrideResumeId || selectedResumeId || undefined,
-          jobId: savedJob?.id,
+          jobId: runJob?.id,
           fields: targetFields,
           screenText: schema.screenText,
-          jobTitle: deepInspect?.jobDetails?.title || inspected?.jobDetails?.title,
-          companyName: deepInspect?.jobDetails?.companyName || inspected?.jobDetails?.companyName,
-          jobDescription: schema.hasCaptcha ? undefined : deepInspect?.jobDetails?.description || inspected?.jobDetails?.description,
+          jobTitle: deepInspect?.jobDetails?.title || runInspection?.jobDetails?.title,
+          companyName: deepInspect?.jobDetails?.companyName || runInspection?.jobDetails?.companyName,
+          jobDescription: schema.hasCaptcha ? undefined : deepInspect?.jobDetails?.description || runInspection?.jobDetails?.description,
         }),
       }));
       // Both must be over before anything else touches the page, whichever one fails.
@@ -1211,12 +1302,15 @@ export function App() {
     return fresh ?? { profiles, resumes };
   };
 
-  const runEndToEndAutoFill = async (resumeOverride?: ResumeDto | null, submitThisRun = false) => {
+  const runEndToEndAutoFill = async (resumeOverride?: ResumeDto | null, submitThisRun = false, target?: FormRunContext) => {
     const run = new AbortController();
     runRef.current = run;
     const { signal } = run;
     setBusy(true);
     setError(null);
+    if (!target) setPostEmailNotice('');
+    const runJob = target ? target.job : savedJob;
+    const runInspection = target ? target.inspection : inspected;
     const latest = await latestWorkspace();
     const profile = latest.profiles.find((p) => p.id === selectedProfileId);
     const selectedResume =
@@ -1235,18 +1329,18 @@ export function App() {
     }
     // Downloads alongside the checks and AI mapping below; it is only needed when the form is filled.
     const resumePayloadPromise = fetchResumePayload(selectedResume);
-    const coverLetterPromise = fetchCoverLetterPayload(savedJob?.id);
+    const coverLetterPromise = fetchCoverLetterPayload(runJob?.id);
     // One free autofill is used per job, however many steps and passes it takes, and also when it is cut short.
     let filledSoFar = 0;
     let usageRecorded = false;
     const recordUsage = () => {
-      if (usageRecorded || !savedJob?.id || filledSoFar === 0) return;
+      if (usageRecorded || !runJob?.id || filledSoFar === 0) return;
       usageRecorded = true;
       void extensionApi<AutofillQuotaDto>('/ai/autofill/record', {
         method: 'POST',
         body: JSON.stringify({
-          jobId: savedJob.id,
-          platform: inspected?.platform ?? 'UNKNOWN',
+          jobId: runJob.id,
+          platform: runInspection?.platform ?? 'UNKNOWN',
           filledCount: filledSoFar,
         }),
       })
@@ -1255,11 +1349,11 @@ export function App() {
     };
     try {
       // Gate free autofills server-side before opening/filling a new job (Pro/Max or BYOK = unlimited).
-      if (savedJob?.id) {
+      if (runJob?.id) {
         try {
           const authz = await extensionApi<AutofillQuotaDto>('/ai/autofill/authorize', {
             method: 'POST',
-            body: JSON.stringify({ jobId: savedJob.id }),
+            body: JSON.stringify({ jobId: runJob.id }),
           });
           setAutofillQuota(authz);
           setAutofillLimitHit(false);
@@ -1268,7 +1362,7 @@ export function App() {
           // A timeout, a dropped connection or a server fault is not "limit reached".
           if (qErr instanceof ApiError && qErr.status < 500 && ![401, 408].includes(qErr.status)) {
             setAutofillLimitHit(true);
-            extensionApi<AutofillQuotaDto>(`/ai/autofill-quota?jobId=${encodeURIComponent(savedJob.id)}`)
+            extensionApi<AutofillQuotaDto>(`/ai/autofill-quota?jobId=${encodeURIComponent(runJob.id)}`)
               .then((q) => setAutofillQuota(q))
               .catch(() => undefined);
           }
@@ -1279,23 +1373,30 @@ export function App() {
         }
       }
 
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!tab?.id) throw new Error('No active tab');
+      const tab = target ? await chrome.tabs.get(target.tabId) : (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+      if (tab?.id == null) throw new Error('No active tab');
+      if (target?.preview && !canUseApplicationPreview(target.preview, tab)) throw new Error(APPLICATION_MOVED);
       const tabId = tab.id;
+      const runContext = target ?? { tabId, inspection: runInspection, job: runJob };
+      const sendFormMessage = <T,>(payload: { type: string; [key: string]: unknown }) =>
+        sendTabMessage<T>(tabId, { ...payload, expectedOrigin: target?.origin });
       applicationTabRef.current = tabId;
+      applicationOriginRef.current = target?.origin;
 
       let combinedFill: FillResult | null = null;
       let finalStep: ApplicationStepStatus | undefined;
       let currentSupportsSubmit = false;
       const visited = new Set<string>();
       const verificationRetries = new Set<string>();
-      const pauseForVerification = (documentUrl?: string): Promise<boolean> =>
-        documentUrl ? awaitApplicantVerification({ tabId, documentUrl }, signal) : Promise.resolve(false);
+      const pauseForVerification = (documentUrl?: string): Promise<boolean> => {
+        if (!documentUrl || target?.origin && new URL(documentUrl).origin !== target.origin) return Promise.resolve(false);
+        return awaitApplicantVerification({ tabId, documentUrl }, signal);
+      };
 
       for (let step = 1; step <= MAX_APPLICATION_STEPS; step++) {
         const alreadyFilled: FillResult | null = combinedFill;
         const { schema, mappedAnswers, unanswered, aiError, supportsAutoSubmit } = await readScreenAndMapAllFields(
-          step === 1 ? answers : {},
+          step === 1 && !target ? answers : {},
           step === 1,
           selectedResume?.id,
           signal,
@@ -1306,7 +1407,7 @@ export function App() {
               readyWithin(coverLetterPromise, 150),
             ]);
             const { result: res } = await withNativeDialogGuard(tabId, () =>
-              sendTabMessage<{ fillResult?: FillResult }>(tabId, {
+              sendFormMessage<{ fillResult?: FillResult }>({
                 type: 'AUTOFILL_PAGE',
                 profile,
                 resume: resInit ?? selectedResume,
@@ -1317,21 +1418,21 @@ export function App() {
             ).catch(() => ({ result: null }));
             if (!combinedFill) filledSoFar = res?.fillResult?.filledCount ?? 0;
           },
-          tabId,
+          runContext,
         );
         signal.throwIfAborted();
         const rollingAnswers = mappedAnswers;
         if (schema.requiresAuth) throw new Error('Sign in to the application site and run Autofill again.');
 
         if (schema.fields.length === 0 && schema.hasCaptcha) {
-          const gate = await sendTabMessage<ApplicationStepStatus>(tabId, { type: 'GET_FORM_STATUS' });
+          const gate = await sendFormMessage<ApplicationStepStatus>({ type: 'GET_FORM_STATUS' });
           if (await pauseForVerification(gate?.documentUrl)) {
             step--;
             continue;
           }
           if (!combinedFill) {
             combinedFill = {
-              platform: inspected?.platform ?? 'UNKNOWN',
+              platform: runInspection?.platform ?? 'UNKNOWN',
               filledCount: 0,
               totalFields: 0,
               details: [],
@@ -1351,7 +1452,7 @@ export function App() {
             coverLetterPromise,
           ]);
           const { result: res, dialogs: handledDialogs } = await withNativeDialogGuard(tab.id, () =>
-            sendTabMessage<{ fillResult?: FillResult; error?: string }>(tab.id!, {
+            sendFormMessage<{ fillResult?: FillResult; error?: string }>({
               type: 'AUTOFILL_PAGE',
               profile,
               resume: resolvedResume,
@@ -1380,7 +1481,7 @@ export function App() {
               stepFill.details.some((d) => d.status === 'MISSING_DATA');
             if (hasNewlyRevealed) {
               setStatusLog(`Step ${step}: mapping newly revealed fields after upload...`);
-              const followInspect = await sendTabMessage<InspectResponse>(tab.id, {
+              const followInspect = await sendFormMessage<InspectResponse>({
                 type: 'INSPECT_PAGE',
                 inspectOptions: true,
                 prepare: false,
@@ -1399,12 +1500,12 @@ export function App() {
                   body: JSON.stringify({
                     profileId: selectedProfileId,
                     resumeId: selectedResume?.id || undefined,
-                    jobId: savedJob?.id,
+                    jobId: runJob?.id,
                     fields: newTargetFields,
                     screenText: followInspect?.formSchema?.screenText,
-                    jobTitle: followInspect?.jobDetails?.title || inspected?.jobDetails?.title,
-                    companyName: followInspect?.jobDetails?.companyName || inspected?.jobDetails?.companyName,
-                    jobDescription: followInspect?.formSchema?.hasCaptcha ? undefined : followInspect?.jobDetails?.description || inspected?.jobDetails?.description,
+                    jobTitle: followInspect?.jobDetails?.title || runInspection?.jobDetails?.title,
+                    companyName: followInspect?.jobDetails?.companyName || runInspection?.jobDetails?.companyName,
+                    jobDescription: followInspect?.formSchema?.hasCaptcha ? undefined : followInspect?.jobDetails?.description || runInspection?.jobDetails?.description,
                   }),
                 }).catch(() => null);
                 missingAnswers.push(...(followAi?.unanswered ?? []));
@@ -1412,7 +1513,7 @@ export function App() {
                   Object.assign(rollingAnswers, followAi.mappedValues);
                   setAnswers({ ...rollingAnswers });
                   const { result: followFillRes } = await withNativeDialogGuard(tab.id, () =>
-                    sendTabMessage<{ fillResult?: FillResult; error?: string }>(tab.id!, {
+                    sendFormMessage<{ fillResult?: FillResult; error?: string }>({
                       type: 'AUTOFILL_PAGE',
                       profile,
                       resume: resolvedResume,
@@ -1439,6 +1540,7 @@ export function App() {
                 coverLetter: clPayload,
                 onStatus: (msg) => setStatusLog(msg),
                 signal,
+                expectedOrigin: target?.origin,
               });
             }
             combinedFill = appendStepFill(combinedFill, explainMissingAnswers(stepFill, missingAnswers));
@@ -1446,7 +1548,7 @@ export function App() {
           }
         }
 
-        const beforeStatus = await sendTabMessage<ApplicationStepStatus>(tabId, { type: 'GET_FORM_STATUS' });
+        const beforeStatus = await sendFormMessage<ApplicationStepStatus>({ type: 'GET_FORM_STATUS' });
         if (schema.hasCaptcha || beforeStatus?.verificationRequired) {
           if (await pauseForVerification(beforeStatus?.documentUrl)) {
             combinedFill = alreadyFilled;
@@ -1484,18 +1586,18 @@ export function App() {
         }
         visited.add(beforeStatus.stepSignature);
 
-        const nextTrigger = await sendTabMessage<{
+        const nextTrigger = await sendFormMessage<{
           triggered: boolean;
           navigated?: boolean;
           atFinalReview?: boolean;
           error?: string;
-        }>(tab.id, {
+        }>({
           type: 'TRIGGER_NEXT_STEP',
-          platform: inspected?.platform,
+          platform: runInspection?.platform,
         });
 
         if (!nextTrigger?.triggered && !nextTrigger?.navigated) {
-          const gate = await sendTabMessage<ApplicationStepStatus>(tabId, { type: 'GET_FORM_STATUS' }).catch(() => null);
+          const gate = await sendFormMessage<ApplicationStepStatus>({ type: 'GET_FORM_STATUS' }).catch(() => null);
           if (gate?.verificationRequired && await pauseForVerification(gate.documentUrl)) {
             visited.delete(beforeStatus.stepSignature);
             combinedFill = alreadyFilled;
@@ -1510,7 +1612,7 @@ export function App() {
 
         setStatusLog(`Step ${step}: saving & advancing to next screen...`);
         const { advanced, retryStep, error: stepError } = await waitForNextStep(tabId, {
-          platform: inspected?.platform,
+          platform: runInspection?.platform,
           previousSignature: beforeStatus?.stepSignature,
           signal,
           onVerification: pauseForVerification,
@@ -1536,16 +1638,16 @@ export function App() {
         void extensionApi('/jobs/record-extension-fill', {
           method: 'POST',
           body: JSON.stringify({
-            jobId: savedJob?.id,
-            url: tab.url || inspected?.jobDetails?.applicationUrl || '',
-            title: inspected?.jobDetails?.title,
-            companyName: inspected?.jobDetails?.companyName,
-            description: inspected?.jobDetails?.description,
-            location: inspected?.jobDetails?.location ?? null,
-            employmentType: inspected?.jobDetails?.employmentType ?? null,
-            workMode: inspected?.jobDetails?.workMode ?? null,
-            atsPlatform: inspected?.platform ?? null,
-            expiresAt: inspected?.jobDetails?.expiresAt ?? null,
+            jobId: runJob?.id,
+            url: tab.url || runInspection?.jobDetails?.applicationUrl || '',
+            title: runInspection?.jobDetails?.title,
+            companyName: runInspection?.jobDetails?.companyName,
+            description: runInspection?.jobDetails?.description,
+            location: runInspection?.jobDetails?.location ?? null,
+            employmentType: runInspection?.jobDetails?.employmentType ?? null,
+            workMode: runInspection?.jobDetails?.workMode ?? null,
+            atsPlatform: runInspection?.platform ?? null,
+            expiresAt: runInspection?.jobDetails?.expiresAt ?? null,
             filledCount: combinedFill.filledCount,
           }),
         }).catch(() => undefined);
@@ -1561,18 +1663,17 @@ export function App() {
       ) {
         signal.throwIfAborted();
         setStatusLog('All required fields verified — submitting form…');
-        const sub = await sendTabMessage<{ navigated?: boolean; submission?: { submitted?: boolean; message?: string; reason?: string } }>(
-          tab.id,
+        const sub = await sendFormMessage<{ navigated?: boolean; submission?: { submitted?: boolean; message?: string; reason?: string } }>(
           submitPageRequest(finalStep),
         ).catch(() => null);
         if (sub?.submission?.submitted || (sub?.navigated && await waitForApplicationReceipt(tabId))) {
-          const tracked = savedJob?.id ? await extensionApi('/ats/submit', {
+          const tracked = runJob?.id ? await extensionApi('/ats/submit', {
             method: 'POST',
             body: JSON.stringify({
-              jobId: savedJob.id,
+              jobId: runJob.id,
               profileId: selectedProfileId,
               resumeId: selectedResume?.id || null,
-              platform: finalStep.platform ?? inspected?.platform ?? 'UNKNOWN',
+              platform: finalStep.platform ?? runInspection?.platform ?? 'UNKNOWN',
               explicitUserApproval: true,
             }),
           }).then(() => true, () => false) : false;
@@ -1603,6 +1704,39 @@ export function App() {
       setStatusLog('');
     } finally {
       if (!signal.aborted) setBusy(false);
+    }
+  };
+
+  const submitFromHiringPost = async (preview: ApplicationPreview, emailStatus: string) => {
+    if (!user || !selectedProfileId) throw new Error('Choose a candidate profile before applying.');
+    const session = sessionRef.current;
+    setBusy(true);
+    setError(null);
+    setPostEmailNotice(emailStatus);
+    try {
+      if (!canUseApplicationPreview(preview, await chrome.tabs.get(preview.tabId))) throw new Error(APPLICATION_MOVED);
+      const origin = new URL(preview.url).origin;
+      const inspection = await sendTabMessage<InspectResponse>(preview.tabId, {
+        type: 'INSPECT_PAGE', expectedOrigin: origin, expectedPageUrl: preview.url,
+      });
+      if (!inspection?.supported || !inspection.jobDetails) throw new Error('No application form or supported job posting was found at this destination.');
+      if (inspection.formSchema?.requiresAuth) throw new Error('Sign in on the application tab, then preview the link again.');
+      if (session !== sessionRef.current) return;
+      const { accessToken } = await getTokens();
+      if (!accessToken || tokenUserId(accessToken) !== user.id) throw new Error('The JobSpirit account changed. Open the hiring post again.');
+      const job = await saveInspectedJob({ ...inspection.jobDetails, applicationUrl: preview.url }, inspection.platform);
+      if (session !== sessionRef.current) return;
+      setInspected(inspection);
+      setSavedJob(job);
+      setFillResult(null);
+      setSubmissionMessage('');
+      setMatchResult(null);
+      setTailoredResult(null);
+      setAnswers({});
+      setMappingUnanswered([]);
+      await runEndToEndAutoFill(null, true, { tabId: preview.tabId, preview, origin, inspection, job });
+    } finally {
+      if (session === sessionRef.current) setBusy(false);
     }
   };
 
@@ -1755,6 +1889,7 @@ export function App() {
       ]);
       if (!tab?.id) throw new Error('No active tab');
       applicationTabRef.current = tab.id;
+      applicationOriginRef.current = undefined;
       const { result: res, dialogs: handledDialogs } = await withNativeDialogGuard(tab.id, () =>
         sendTabMessage<{ fillResult?: FillResult; error?: string }>(tab.id!, {
           type: 'AUTOFILL_PAGE',
@@ -1819,11 +1954,12 @@ export function App() {
       if (markSubmitted) {
         const tabId = applicationTabRef.current;
         if (tabId == null) throw new Error('Open and fill the employer’s application first.');
-        const step = await sendTabMessage<ApplicationStepStatus>(tabId, { type: 'GET_FORM_STATUS' });
+        const expectedOrigin = applicationOriginRef.current;
+        const step = await sendTabMessage<ApplicationStepStatus>(tabId, { type: 'GET_FORM_STATUS', expectedOrigin });
         if (!step?.atFinalReview) throw new Error('Open the final Submit screen in the application tab.');
         const sub = await sendTabMessage<{ navigated?: boolean; submission?: { submitted?: boolean; message?: string; reason?: string } }>(
           tabId,
-          submitPageRequest(step),
+          { ...submitPageRequest(step), expectedOrigin },
         );
         if (!sub?.submission?.submitted && !(sub?.navigated && await waitForApplicationReceipt(tabId))) {
           throw new Error(sub?.submission?.message || sub?.submission?.reason ||
@@ -1870,6 +2006,7 @@ export function App() {
     UNSUPPORTED: 0,
     AI_QA: 0,
     OUTREACH: 0,
+    HIRING_POST: 0,
     JOB_DETECTED: 1,
     MATCH_DETAILS: 2,
     AUTOFILL_ASSISTANT: 3,
@@ -2223,6 +2360,9 @@ export function App() {
         <div className="sr-only" role="alert" aria-live="assertive" aria-atomic="true">
           {verificationAnnouncement}
         </div>
+        {postEmailNotice && (screen === 'REVIEW' || screen === 'COMPLETED') && (
+          <div className="banner info" role="status">{postEmailNotice}</div>
+        )}
         <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
           {screenAnnouncement}
         </div>
@@ -2717,6 +2857,14 @@ export function App() {
               <button
                 className="btn secondary block dash-cta"
                 type="button"
+                onClick={() => void captureHighlightedHiringPost()}
+                disabled={busy}
+              >
+                <Icon name="list" size={14} /> Apply from LinkedIn selection
+              </button>
+              <button
+                className="btn secondary block dash-cta"
+                type="button"
                 onClick={openAiQuestionHelper}
                 disabled={busy}
               >
@@ -2729,6 +2877,10 @@ export function App() {
                 disabled={busy}
               >
                 <Icon name="message" size={14} /> Message a recruiter (LinkedIn / Email)
+              </button>
+              <button className="btn secondary block dash-cta" type="button" disabled={busy}
+                onClick={() => void chrome.tabs.create({ url: `${WEB_URL}/outreach/application` }).catch(() => setError('Could not open Application Outreach.'))}>
+                <Icon name="external" size={14} /> Open Career Outreach
               </button>
             </div>
           </>
@@ -2793,21 +2945,23 @@ export function App() {
                 </p>
               )}
 
-              {inspected.formSchema?.hasCaptcha && (
-                <div
-                  className="banner"
-                  role="alert"
-                  style={{
-                    background: 'var(--warn-soft)',
-                    color: 'var(--warn)',
-                    borderColor: 'transparent',
-                  }}
-                >
-                  <Icon name="alert" size={16} />
-                  <span className="grow">
-                    Autofill can fill the application fields on this page. Complete verification in the job tab before continuing or submitting.
-                  </span>
-                </div>
+              {detectedVerification && !verificationTab && (
+                <>
+                  <div
+                    className="banner"
+                    style={{
+                      background: 'var(--warn-soft)',
+                      color: 'var(--warn)',
+                      borderColor: 'transparent',
+                    }}
+                  >
+                    <Icon name="alert" size={16} />
+                    <span className="grow">
+                      Autofill can fill the application fields. Complete verification in the job tab before continuing or submitting.
+                    </span>
+                  </div>
+                  <VerificationHelp />
+                </>
               )}
             </div>
 
@@ -3226,6 +3380,7 @@ export function App() {
                 {inspected?.jobDetails?.title} · {inspected?.jobDetails?.companyName}
               </p>
             </div>
+            {reviewHasVerificationWarning && !verificationTab && <VerificationHelp />}
             <div>
               <div className="row between" style={{ marginBottom: 6 }}>
                 <span className="muted">
@@ -3427,6 +3582,20 @@ export function App() {
               </button>
             </div>
           </div>
+        )}
+
+        {screen === 'HIRING_POST' && currentHiringPost && user && (
+          <HiringPostScreen
+            key={currentHiringPost.id}
+            post={currentHiringPost}
+            userId={user.id}
+            profileId={selectedProfileId}
+            profileName={profiles.find((profile) => profile.id === selectedProfileId)?.fullName}
+            resumeName={resumes.find((resume) => resume.id === selectedResumeId)?.fileName}
+            busy={busy}
+            onBack={() => setScreen('DASHBOARD')}
+            onApply={submitFromHiringPost}
+          />
         )}
 
         {screen === 'OUTREACH' && (
@@ -3697,20 +3866,23 @@ export function App() {
 }
 
 function VerificationHelp() {
+  const draftRef = useRef<HTMLTextAreaElement | null>(null);
   const [copyStatus, setCopyStatus] = useState('');
 
   return (
     <details className="verification-help">
       <summary>Verification help</summary>
-      <p>Use the site’s audio option if offered. If the challenge is inaccessible, ask the hiring team for another way to apply. Include the job title when you send the request.</p>
+      <p>In the job tab, look for an audio challenge or accessibility option. If you can’t complete the challenge, copy the request below and send it to the hiring team with the job title.</p>
       <label htmlFor="verification-request-draft">Accessibility request draft</label>
-      <textarea id="verification-request-draft" className="textarea" rows={5} value={ACCESSIBLE_APPLICATION_REQUEST} readOnly />
+      <textarea ref={draftRef} id="verification-request-draft" className="textarea" rows={5} value={ACCESSIBLE_APPLICATION_REQUEST} readOnly />
       <button type="button" className="btn secondary sm" onClick={async () => {
         try {
           await navigator.clipboard.writeText(ACCESSIBLE_APPLICATION_REQUEST);
           setCopyStatus('Request copied.');
         } catch {
-          setCopyStatus('Could not copy automatically. Select and copy the text in the draft field.');
+          draftRef.current?.focus();
+          draftRef.current?.select();
+          setCopyStatus('Request text selected. Use your keyboard’s copy command.');
         }
       }}>
         Copy request

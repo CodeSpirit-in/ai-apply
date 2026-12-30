@@ -14,6 +14,7 @@ import {
   FileText,
   UserCircle,
   Send,
+  Route,
   MailCheck,
   Settings,
   BarChart3,
@@ -40,6 +41,7 @@ const CANDIDATE_NAV_ITEMS = [
   { href: '/applications', label: 'Applications', icon: Briefcase },
   { href: '/insights', label: 'Insights', icon: BarChart3 },
   { href: '/outreach', label: 'Recruiter Outreach', icon: Send },
+  { href: '/outreach/application', label: 'Career Outreach', icon: Route },
   { href: '/email-finder', label: 'Email Validator & Finder', icon: MailCheck },
   { href: '/resumes', label: 'Resumes', icon: FileText },
   { href: '/cover-letters', label: 'Cover Letters', icon: PenLine },
@@ -87,6 +89,7 @@ export function SidebarShell({ children }: { children: React.ReactNode }) {
               <Link
                 key={item.href}
                 href={item.href}
+                aria-current={pathname === item.href ? 'page' : undefined}
                 onClick={() => setMobileOpen(false)}
                 className={cn(
                   'flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition',

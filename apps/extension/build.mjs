@@ -18,9 +18,10 @@ const wantZip = process.argv.includes('--zip');
 // `--outdir=<path>` builds somewhere else (perf/test runs) without touching the loaded dist/ folder.
 const OUT_DIR = process.argv.find((a) => a.startsWith('--outdir='))?.slice('--outdir='.length) || 'dist';
 
-// Load .env.production when invoked with --prod. Existing process.env wins.
-if (isProd && existsSync('.env.production')) {
-  for (const raw of readFileSync('.env.production', 'utf8').split(/\r?\n/)) {
+// Load .env.production for --prod builds, or .env.local for local dev builds. Existing process.env wins.
+const envFile = isProd ? '.env.production' : '.env.local';
+if (existsSync(envFile)) {
+  for (const raw of readFileSync(envFile, 'utf8').split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     const eq = line.indexOf('=');
@@ -82,12 +83,12 @@ const stripIconMap = (obj) =>
 const webBridgeMatches = isProd
   ? prodWebMatches
   : Array.from(
-      new Set([
-        'http://localhost:3000/*',
-        'http://127.0.0.1:3000/*',
-        ...([WEB_URL, ...RAW_WEB_URLS.split(',')].map(originPattern).filter(Boolean)),
-      ]),
-    );
+    new Set([
+      'http://localhost:3000/*',
+      'http://127.0.0.1:3000/*',
+      ...([WEB_URL, ...RAW_WEB_URLS.split(',')].map(originPattern).filter(Boolean)),
+    ]),
+  );
 
 const apiOrigin = (() => {
   try {
@@ -108,10 +109,10 @@ const distManifest = {
     : ['http://localhost/*', 'http://127.0.0.1/*', 'https://*/*'],
   action: rootManifest.action
     ? {
-        ...rootManifest.action,
-        default_popup: stripDistPrefix(rootManifest.action.default_popup),
-        default_icon: stripIconMap(rootManifest.action.default_icon),
-      }
+      ...rootManifest.action,
+      default_popup: stripDistPrefix(rootManifest.action.default_popup),
+      default_icon: stripIconMap(rootManifest.action.default_icon),
+    }
     : undefined,
   side_panel: rootManifest.side_panel
     ? { ...rootManifest.side_panel, default_path: stripDistPrefix(rootManifest.side_panel.default_path) }
@@ -121,14 +122,14 @@ const distManifest = {
     : undefined,
   content_scripts: Array.isArray(rootManifest.content_scripts)
     ? rootManifest.content_scripts.map((cs) => {
-        const js = Array.isArray(cs.js) ? cs.js.map(stripDistPrefix) : cs.js;
-        const isWebBridge = Array.isArray(js) && js.includes('web-bridge.js');
-        return {
-          ...cs,
-          js,
-          matches: isWebBridge ? webBridgeMatches : cs.matches,
-        };
-      })
+      const js = Array.isArray(cs.js) ? cs.js.map(stripDistPrefix) : cs.js;
+      const isWebBridge = Array.isArray(js) && js.includes('web-bridge.js');
+      return {
+        ...cs,
+        js,
+        matches: isWebBridge ? webBridgeMatches : cs.matches,
+      };
+    })
     : undefined,
 };
 

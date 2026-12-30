@@ -35,7 +35,9 @@ import { ZodValidationPipe } from '../common/zod-validation.pipe';
 import { loadUserPlan, startOfUtcDay } from '../common/plan-limits';
 import { PrismaService } from '../prisma/prisma.module';
 import {
+  extractCompanyLinkedin,
   extractEmails,
+  extractFoundersFromText,
   extractPeople,
   inferPattern,
   localFor,
@@ -80,27 +82,31 @@ const UNREACHABLE_TTL_MS = 5 * 60_000;
 const VERIFY_CACHE_SECONDS = 10 * 60;
 const MAX_CANDIDATES = 24;
 const MAX_WEBSITE_EMAILS = 25;
-const COMMON_COMPANY_LOCALS = [
-  'contact',
+export const COMMON_COMPANY_LOCALS = [
   'hr',
   'careers',
-  'jobs',
+  'founders',
   'talent',
+  'jobs',
+  'hiring',
+  'people',
   'recruiting',
   'recruitment',
-  'hello',
-  'info',
+  'contact',
   'team',
+  'info',
+  'hello',
   'support',
-  'founders',
 ];
 const USER_AGENT = 'JobSpiritBot/1.0 (+email lookup; respects robots.txt)';
 
-interface SiteSnapshot {
+export interface SiteSnapshot {
   origin: string | null;
   organization?: string;
+  linkedinUrl?: string;
   emails: Array<[string, string]>;
   people: PersonName[];
+  founders?: Array<{ name: string; title: string; sourceUrl?: string }>;
   pages: number;
 }
 
@@ -508,12 +514,12 @@ export class EmailToolsService {
 
   /* ---------------------------------------------------- domain search */
 
-  private async readCapped(res: Response): Promise<string> {
+  private async readCapped(res: Response, maxBytes = MAX_PAGE_BYTES): Promise<string> {
     if (!res.body) return '';
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
-    while (total < MAX_PAGE_BYTES) {
+    while (total < maxBytes) {
       const { done, value } = await reader.read();
       if (done || !value) break;
       chunks.push(value);
@@ -523,23 +529,67 @@ export class EmailToolsService {
     return Buffer.concat(chunks).toString('utf8');
   }
 
-  /** Cached, JSON-safe snapshot of a company's public pages (emails + people), shared by verify and domain search. */
+  /** Public wrapper for Career Outreach email enrichment (single batched SMTP session, zero duplicate scraping). */
+  getSiteSnapshot(domain: string): Promise<SiteSnapshot> {
+    return this.siteSnapshot(domain);
+  }
+
+  /** Probes a batch of addresses at `domain` in one SMTP session with catch-all control check & DNS auth info. */
+  async probeDomainBatch(domain: string, emails: string[], mustProbe?: number): Promise<{
+    mail: MailHosts;
+    auth: DomainAuthInfo;
+    probe: ProbeResult;
+  }> {
+    const normalized = normalizeDomainInput(domain);
+    if (!normalized) {
+      return {
+        mail: { hasMail: false, hosts: [] },
+        auth: { spf: null, dmarc: null, dmarcPolicy: null },
+        probe: {
+          outcomes: new Map(),
+          diagnostics: new Map(),
+          catchAll: null,
+          available: false,
+          policyAfterUserCheck: false,
+          lastCode: null,
+          lastDiagnostic: null,
+          blockedReason: null,
+          mxHost: null,
+          controlProbe: null,
+        },
+      };
+    }
+    const [mail, auth] = await Promise.all([this.getMailInfo(normalized), this.getDomainAuth(normalized)]);
+    const unique = [...new Set(emails.map((e) => e.trim().toLowerCase()).filter((e) => e.endsWith(`@${normalized}`)))];
+    const probe = await this.probeAddresses(normalized, mail, unique, mustProbe ?? unique.length);
+    return { mail, auth, probe };
+  }
+
+  /** Cached, JSON-safe snapshot of a company's public pages (emails + people + founders + LinkedIn URL), shared by verify and domain search. */
   private siteSnapshot(domain: string): Promise<SiteSnapshot> {
-    return this.cache.getOrSet(`emailtools:site2:${domain}`, 3600, async () => {
+    return this.cache.getOrSet(`emailtools:site4:${domain}`, 3600, async () => {
       const s = await this.scrapeSite(domain);
-      return { origin: s.origin, organization: s.organization, emails: [...s.emails.entries()], people: s.people, pages: s.pages };
+      return {
+        origin: s.origin,
+        organization: s.organization,
+        linkedinUrl: s.linkedinUrl,
+        emails: [...s.emails.entries()],
+        people: s.people,
+        founders: s.founders,
+        pages: s.pages,
+      };
     });
   }
 
-  private async fetchHtml(url: string, timeoutMs = 8000): Promise<{ html: string; url: string } | null> {
+  private async fetchHtml(url: string, timeoutMs = 8000, maxReadBytes = MAX_PAGE_BYTES): Promise<{ html: string; url: string } | null> {
     try {
       const res = await safeFetch(
         url,
         { headers: { 'User-Agent': USER_AGENT, Accept: 'text/html,application/xhtml+xml' }, signal: AbortSignal.timeout(timeoutMs) },
-        { maxBytes: 5 * 1024 * 1024 },
+        { maxBytes: 8 * 1024 * 1024 },
       );
       if (!res.ok || !/html|xml/i.test(res.headers.get('content-type') || 'html')) return null;
-      return { html: await this.readCapped(res), url: res.url || url };
+      return { html: await this.readCapped(res, maxReadBytes), url: res.url || url };
     } catch {
       return null;
     }
@@ -557,14 +607,24 @@ export class EmailToolsService {
   private async scrapeSite(domain: string): Promise<{
     origin: string | null;
     organization?: string;
+    linkedinUrl?: string;
     emails: Map<string, string>;
     people: PersonName[];
+    founders: Array<{ name: string; title: string; sourceUrl?: string }>;
     pages: number;
   }> {
     const emails = new Map<string, string>();
     const people: PersonName[] = [];
+    const foundersMap = new Map<string, { name: string; title: string; sourceUrl?: string }>();
+    const addFounders = (html: string, sourceUrl: string) => {
+      for (const f of extractFoundersFromText(html)) {
+        const k = f.name.toLowerCase();
+        if (!foundersMap.has(k)) foundersMap.set(k, { ...f, sourceUrl });
+      }
+    };
     let origin: string | null = null;
     let organization: string | undefined;
+    let linkedinUrl: string | undefined;
     let pages = 0;
     let robots = '';
 
@@ -577,26 +637,40 @@ export class EmailToolsService {
       pages += 1;
       organization = home.html.match(/property=["']og:site_name["'][^>]*content=["']([^"']{1,80})["']/i)?.[1]
         ?? home.html.match(/<title[^>]*>([^<]{1,120})<\/title>/i)?.[1]?.split(/[|\-–—:]/)[0]?.trim();
+      linkedinUrl = extractCompanyLinkedin(home.html, domain);
       for (const e of extractEmails(home.html, domain)) if (!emails.has(e)) emails.set(e, home.url);
       people.push(...extractPeople(home.html));
+      addFounders(home.html, home.url);
       break;
     }
-    if (!origin) return { origin, emails, people, pages };
+    if (!origin) return { origin, emails, people, founders: [], pages };
 
     const paths = SCAN_PATHS.filter((p) => p !== '/' && robotsAllows(robots, p)).slice(0, MAX_PAGES - 1);
-    // At most MAX_PAGES - 1 small pages, fetched together; a slow secondary page is not worth the full wait.
-    for (const page of await Promise.all(paths.map((p) => this.fetchHtml(`${origin}${p}`, 5000)))) {
+    // At most MAX_PAGES - 1 small pages, fetched together; cap secondary reads to 320 KB for snappy startup scanning.
+    for (const page of await Promise.all(paths.map((p) => this.fetchHtml(`${origin}${p}`, 3500, 320_000)))) {
       if (!page) continue;
       pages += 1;
+      if (!linkedinUrl) linkedinUrl = extractCompanyLinkedin(page.html, domain);
       for (const e of extractEmails(page.html, domain)) if (!emails.has(e)) emails.set(e, page.url);
       people.push(...extractPeople(page.html));
+      if (/about|team|founder|company|leadership/i.test(page.url) || foundersMap.size === 0) {
+        addFounders(page.html, page.url);
+      }
     }
     const seen = new Set<string>();
     const unique = people.filter((p) => {
       const k = `${p.first}.${p.last}`.toLowerCase();
       return seen.has(k) ? false : (seen.add(k), true);
     });
-    return { origin, organization, emails, people: unique.slice(0, 15), pages };
+    return {
+      origin,
+      organization,
+      linkedinUrl,
+      emails,
+      people: unique.slice(0, 15),
+      founders: [...foundersMap.values()].slice(0, 6),
+      pages,
+    };
   }
 
   async searchDomain(raw: string): Promise<{ result: EmailDomainSearchResultDto; units: number }> {
@@ -617,7 +691,7 @@ export class EmailToolsService {
 
     const snapshot = await this.siteSnapshot(domain);
     const site = { ...snapshot, emails: new Map(snapshot.emails) };
-    if (!site.origin) await this.cache.del(`emailtools:site2:${domain}`); // a failed fetch must not stick for an hour
+    if (!site.origin) await this.cache.del(`emailtools:site4:${domain}`); // a failed fetch must not stick for an hour
     if (!site.origin) notes.push('The company website could not be fetched, so only the mail server was checked.');
 
     const websiteEmails = [...site.emails.keys()].slice(0, MAX_WEBSITE_EMAILS);

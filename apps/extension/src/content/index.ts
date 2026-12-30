@@ -10,7 +10,7 @@ import type {
   ResumeDto,
 } from '@applypilot/shared-types';
 
-export type ContentRequest =
+export type ContentRequest = (
   | { type: 'GET_FORM_STATUS'; platform?: ATSPlatform }
   | { type: 'PAGE_STATE'; platform?: ATSPlatform }
   | { type: 'TRIGGER_APPLY'; platform?: ATSPlatform }
@@ -40,7 +40,8 @@ export type ContentRequest =
       expectedStepSignature?: string;
       expectedPlatform?: ATSPlatform;
       expectedUrl?: string;
-    };
+    }
+) & { expectedOrigin?: string; expectedPageUrl?: string };
 
 type MessageHandler = (
   message: ContentRequest,
@@ -326,6 +327,11 @@ if (!window.__applypilotContentLoaded) {
   window.__applypilotContentLoaded = true;
   chrome.runtime.onMessage.addListener((message: ContentRequest, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id || sender.tab) {
+      return false;
+    }
+    if ((message.expectedOrigin && window.location.origin !== message.expectedOrigin) ||
+      (message.expectedPageUrl && window.location.href !== message.expectedPageUrl)) {
+      sendResponse({ applicationMoved: true });
       return false;
     }
     // Ignore tiny third-party/reCAPTCHA iframes when top frame is handling the page

@@ -53,6 +53,9 @@ import { jwtAccessSecret } from '../common/security';
 import { loadUserPlan, startOfUtcDay } from '../common/plan-limits';
 import { PrismaService } from '../prisma/prisma.module';
 import { ProfilesModule, ProfilesService } from '../profiles/profiles.module';
+import { ApplicationOutreachController, linkedInEntity, outreachHttpsUrl } from './application-outreach';
+import { EmailToolsModule } from '../email-tools/email-tools.module';
+import { JobSourcesModule } from '../job-sources/job-sources.module';
 import { LocalStorageService } from '../storage/storage.module';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const MailComposer = require('nodemailer/lib/mail-composer') as new (options: Record<string, unknown>) => {
@@ -73,15 +76,21 @@ function stateSecret(): string {
 
 const usedOAuthStateNonces = new Map<string, number>();
 
+const ALLOWED_GMAIL_RETURN_PATHS = new Set(['/outreach', '/outreach/application']);
+function sanitizeGmailReturnTo(raw?: string): string {
+  return raw && ALLOWED_GMAIL_RETURN_PATHS.has(raw) ? raw : '/outreach';
+}
+
 /** Signed, short-lived, single-use OAuth `state` so the public callback prevents CSRF and replay. */
-export function signOAuthState(userId: string, now = Date.now()): string {
+export function signOAuthState(userId: string, now = Date.now(), returnTo?: string): string {
   const jti = randomBytes(16).toString('base64url');
-  const payload = Buffer.from(JSON.stringify({ u: userId, e: now + STATE_TTL_MS, j: jti })).toString('base64url');
+  const r = sanitizeGmailReturnTo(returnTo);
+  const payload = Buffer.from(JSON.stringify({ u: userId, e: now + STATE_TTL_MS, j: jti, r })).toString('base64url');
   const sig = createHmac('sha256', stateSecret()).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
-export function verifyOAuthState(state: string, now = Date.now()): string | null {
+export function verifyOAuthStateData(state: string, now = Date.now()): { userId: string; returnTo: string } | null {
   const [payload, sig] = (state || '').split('.');
   if (!payload || !sig) return null;
   const expected = createHmac('sha256', stateSecret()).update(payload).digest('base64url');
@@ -93,6 +102,7 @@ export function verifyOAuthState(state: string, now = Date.now()): string | null
       u?: string;
       e?: number;
       j?: string;
+      r?: string;
     };
     if (!data.u || !data.e || data.e < now) return null;
     if (data.j) {
@@ -104,10 +114,14 @@ export function verifyOAuthState(state: string, now = Date.now()): string | null
       }
       usedOAuthStateNonces.set(data.j, data.e);
     }
-    return data.u;
+    return { userId: data.u, returnTo: sanitizeGmailReturnTo(data.r) };
   } catch {
     return null;
   }
+}
+
+export function verifyOAuthState(state: string, now = Date.now()): string | null {
+  return verifyOAuthStateData(state, now)?.userId ?? null;
 }
 
 export async function buildRawMessage(input: {
@@ -146,6 +160,8 @@ const generateSchema = z.object({
   tone: z.enum(['professional', 'friendly', 'concise']).default('professional'),
   profileId: z.string().uuid().optional(),
   recruiterName: z.string().trim().max(120).optional(),
+  recipientRole: z.string().trim().max(160).optional(),
+  applicationUrl: z.string().trim().max(2000).optional(),
   company: z.string().trim().max(160).optional(),
   roleTitle: z.string().trim().max(160).optional(),
   context: z.string().max(12000).optional(),
@@ -178,11 +194,13 @@ const templateSchema = z.object({
 });
 const sendSchema = z.object({
   to: z.string().trim().max(254),
+  expectedFrom: z.string().trim().email().max(254).optional(),
   subject: z.string().trim().min(1).max(200),
   body: z.string().trim().min(10).max(8000),
   attachResume: z.boolean().default(true),
   resumeId: z.string().uuid().optional(),
   recipientName: z.string().trim().max(120).optional(),
+  recipientLinkedin: z.string().trim().max(500).optional(),
   company: z.string().trim().max(160).optional(),
   roleTitle: z.string().trim().max(160).optional(),
   contextKind: z.enum(['JD', 'POST', 'NONE']).optional(),
@@ -243,7 +261,7 @@ export class GmailService {
     return Boolean(c.clientId && c.clientSecret);
   }
 
-  getAuthUrl(userId: string): { url: string; redirectUri: string } {
+  getAuthUrl(userId: string, returnTo?: string): { url: string; redirectUri: string } {
     const c = this.creds();
     if (!c.clientId || !c.clientSecret) {
       throw new ServiceUnavailableException(
@@ -258,14 +276,15 @@ export class GmailService {
       access_type: 'offline',
       prompt: 'consent',
       include_granted_scopes: 'true',
-      state: signOAuthState(userId),
+      state: signOAuthState(userId, Date.now(), returnTo),
     });
     return { url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`, redirectUri: c.redirectUri };
   }
 
-  async handleCallback(code: string, state: string): Promise<{ userId: string; email: string }> {
-    const userId = verifyOAuthState(state);
-    if (!userId) throw new BadRequestException('Invalid or expired Gmail connect session. Please try again.');
+  async handleCallback(code: string, state: string): Promise<{ userId: string; email: string; returnTo: string }> {
+    const verified = verifyOAuthStateData(state);
+    if (!verified) throw new BadRequestException('Invalid or expired Gmail connect session. Please try again.');
+    const { userId, returnTo } = verified;
     const c = this.creds();
     const res = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
@@ -317,7 +336,7 @@ export class GmailService {
       scope: tokens.scope ?? null,
     };
     await this.prisma.gmailConnection.upsert({ where: { userId }, create: { userId, ...data }, update: data });
-    return { userId, email };
+    return { userId, email, returnTo };
   }
 
   async status(userId: string) {
@@ -394,10 +413,14 @@ export class GmailService {
       subject: string;
       text: string;
       fromName?: string;
+      expectedFrom?: string;
       attachment?: { filename: string; content: Buffer; contentType?: string } | null;
     },
   ): Promise<{ messageId: string; from: string }> {
     const { token, email } = await this.getAccessToken(userId);
+    if (input.expectedFrom && input.expectedFrom.toLowerCase() !== email.toLowerCase()) {
+      throw new ConflictException('The connected Gmail account changed. Review the sender before sending.');
+    }
     const safeName = (input.fromName || '').replace(/["<>\r\n]/g, '').trim();
     const from = safeName ? `"${safeName}" <${email}>` : email;
     const raw = await buildRawMessage({
@@ -564,6 +587,8 @@ export class OutreachService {
     const context = input.context ? sanitizeUntrusted(input.context, 12000).text || undefined : undefined;
     const roleTitle = oneLine(input.roleTitle) ?? (input.contextKind !== 'NONE' ? roleFromText(context) : undefined);
     const company = oneLine(input.company);
+    const applicationUrl = outreachHttpsUrl(input.applicationUrl)?.href;
+    const recipientRole = oneLine(input.recipientRole);
     const conversation = input.conversation?.map((m) => ({ from: m.from, text: sanitizeUntrusted(m.text, 1200).text }));
     const senderNote = input.senderNote ? sanitizeUntrusted(input.senderNote, 400).text : undefined;
     const target = [roleTitle, company, context].filter(Boolean).join('\n');
@@ -579,13 +604,15 @@ export class OutreachService {
       variant: input.variant,
       maxChars: input.maxChars,
       recruiterName: oneLine(input.recruiterName, 120),
+      recipientRole,
+      applicationUrl,
       company,
       roleTitle,
       context,
       contextKind: input.contextKind,
       senderNote,
     };
-    const allowedUrls = [profile.linkedinUrl, profile.githubUrl, profile.portfolioUrl].filter((u): u is string => Boolean(u));
+    const allowedUrls = [profile.linkedinUrl, profile.githubUrl, profile.portfolioUrl, input.channel === 'EMAIL' ? applicationUrl : undefined].filter((u): u is string => Boolean(u));
     const resumeRef = resume ? { id: resume.id, fileName: resume.fileName } : null;
     const grounding = {
       profileId: profile.id,
@@ -605,6 +632,8 @@ export class OutreachService {
       intent: input.intent as EmailIntent,
       tone: input.tone,
       recruiterName: params.recruiterName,
+      recipientRole,
+      applicationUrl,
       company,
       roleTitle,
       // The email engine picks from the full text itself; the LinkedIn one is given the parts that matter.
@@ -789,6 +818,7 @@ export class OutreachService {
       channel: 'EMAIL' as const,
       recipientName: input.recipientName ?? null,
       recipientEmail: to,
+      recipientLinkedin: linkedInEntity(input.recipientLinkedin, 'in') ?? null,
       company: input.company ?? null,
       roleTitle: input.roleTitle ?? null,
       contextKind: input.contextKind ?? null,
@@ -804,6 +834,7 @@ export class OutreachService {
         subject: input.subject,
         text: input.body,
         fromName,
+        expectedFrom: input.expectedFrom,
         attachment,
       });
       const row = await this.prisma.outreachMessage.create({
@@ -925,14 +956,14 @@ export class OutreachController {
     @Res() res: Response,
   ) {
     const web = (process.env.NEXT_PUBLIC_WEB_URL || 'http://localhost:3000').replace(/\/$/, '');
-    const back = (q: string) => res.redirect(`${web}/outreach?${q}`);
-    if (error || !code || !state) return back(`gmail=error&reason=${encodeURIComponent(error || 'missing_code')}`);
+    const back = (path: string, q: string) => res.redirect(`${web}${sanitizeGmailReturnTo(path)}?${q}`);
+    if (error || !code || !state) return back('/outreach', `gmail=error&reason=${encodeURIComponent(error || 'missing_code')}`);
     try {
       const out = await this.gmail.handleCallback(code, state);
-      return back(`gmail=connected&email=${encodeURIComponent(out.email)}`);
+      return back(out.returnTo, `gmail=connected&email=${encodeURIComponent(out.email)}`);
     } catch (err) {
       const reason = err instanceof Error ? err.message : 'failed';
-      return back(`gmail=error&reason=${encodeURIComponent(reason.slice(0, 200))}`);
+      return back('/outreach', `gmail=error&reason=${encodeURIComponent(reason.slice(0, 200))}`);
     }
   }
 
@@ -946,8 +977,8 @@ export class OutreachController {
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
   @Get('gmail/auth-url')
-  gmailAuthUrl(@CurrentUser() user: AuthenticatedUser) {
-    return this.gmail.getAuthUrl(user.userId);
+  gmailAuthUrl(@CurrentUser() user: AuthenticatedUser, @Query('returnTo') returnTo?: string) {
+    return this.gmail.getAuthUrl(user.userId, returnTo);
   }
 
   @ApiBearerAuth()
@@ -1041,8 +1072,8 @@ export class OutreachController {
 }
 
 @Module({
-  imports: [AIModule, ProfilesModule],
-  controllers: [OutreachController],
+  imports: [AIModule, ProfilesModule, JobSourcesModule, EmailToolsModule],
+  controllers: [OutreachController, ApplicationOutreachController],
   providers: [GmailService, OutreachService],
   exports: [OutreachService, GmailService],
 })

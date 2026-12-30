@@ -695,6 +695,14 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); curso
 .banner.success { background: var(--success-soft); border-color: color-mix(in srgb, var(--success) 28%, transparent); color: var(--success); }
 .banner button { background: none; border: none; color: inherit; cursor: pointer; font-size: 12px; font-weight: 600; padding: 0; }
 
+.hiring-post { display: grid; gap: 12px; }
+.hiring-post > .btn.ghost { justify-self: start; }
+.hiring-post-group { display: grid; gap: 8px; min-width: 0; margin-top: 4px; }
+.hiring-post-group label, .hiring-post summary { font-size: 12px; font-weight: 600; }
+.hiring-post summary { cursor: pointer; }
+.hiring-post-text { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; }
+.hiring-post [role="status"] { font-size: 12px; }
+
 .verification-help {
   padding: 8px 11px;
   border: 1px solid var(--border);

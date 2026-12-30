@@ -19,6 +19,11 @@ const ALLOWED_ACTIONS = new Set([
   'GET_DISCOVERY',
   'STOP_DISCOVERY',
   'CLEAR_DISCOVERY',
+  'GET_OUTREACH_CONTACT_SELECTION',
+  'DISMISS_OUTREACH_CONTACT_SELECTION',
+  'OPEN_OUTREACH_CONTACT_SEARCHES',
+  'SCAN_CAREER_CONTACTS',
+  'COMPOSE_LINKEDIN_DRAFT',
 ]);
 
 window.addEventListener('message', (event: MessageEvent) => {
@@ -125,6 +130,9 @@ chrome.runtime.onMessage.addListener(
         },
         window.location.origin,
       );
+    }
+    if (message?.type === 'OUTREACH_CONTACT_SELECTION_READY' && window.location.pathname === '/outreach/application') {
+      window.postMessage({ source: EXT_SOURCE, type: message.type }, window.location.origin);
     }
     return false;
   },

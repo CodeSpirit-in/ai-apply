@@ -1,5 +1,10 @@
 import type { JobFilter } from '@applypilot/config';
-import type { AuthTokensResponse } from '@applypilot/shared-types';
+import type {
+  ApplicationOutreachBrowserSelection,
+  AuthTokensResponse,
+  CareerChromeScanResult,
+  LinkedInComposeTabResult,
+} from '@applypilot/shared-types';
 import { apiFetch, getStoredTokens } from './api';
 
 export interface ExtensionBatchItemProgress {
@@ -57,7 +62,14 @@ function sendToExtension<T>(action: string, payload?: unknown, timeoutMs = 2000)
       window.clearTimeout(timer);
       window.removeEventListener('message', handler);
       if (msg.ok === false) {
-        reject(new Error(msg.error || 'Extension error'));
+        const rawErr = msg.error || 'Extension error';
+        reject(
+          new Error(
+            /unsupported bridge action/i.test(rawErr)
+              ? 'An older JobSpirit extension copy is running in Chrome. In chrome://extensions, reload the extension loaded from apps/extension/dist (disable any duplicate copy), then refresh this page.'
+              : rawErr,
+          ),
+        );
       } else {
         resolve(msg.data as T);
       }
@@ -74,6 +86,68 @@ function sendToExtension<T>(action: string, payload?: unknown, timeoutMs = 2000)
       window.location.origin,
     );
   });
+}
+
+export async function readOutreachContactSelection(userId: string): Promise<ApplicationOutreachBrowserSelection | null> {
+  const result = await sendToExtension<{ selection: ApplicationOutreachBrowserSelection | null }>('GET_OUTREACH_CONTACT_SELECTION', { userId });
+  return result?.selection ?? null;
+}
+
+export async function dismissOutreachContactSelection(userId: string, id: string): Promise<void> {
+  await sendToExtension('DISMISS_OUTREACH_CONTACT_SELECTION', { userId, id });
+}
+
+export function openOutreachContactSearches(userId: string, company: string, role: string): Promise<{ opened: number }> {
+  return sendToExtension('OPEN_OUTREACH_CONTACT_SEARCHES', { userId, company, role });
+}
+
+export function scanCareerContactsViaExtension(
+  userId: string,
+  company: string,
+  role: string,
+  options?: {
+    companyLinkedin?: string;
+    companyWebsite?: string;
+    companyDomain?: string;
+    hiringQuery?: string;
+    referralQuery?: string;
+  },
+): Promise<CareerChromeScanResult> {
+  return sendToExtension(
+    'SCAN_CAREER_CONTACTS',
+    {
+      userId,
+      company,
+      role,
+      ...(options?.companyLinkedin ? { companyLinkedin: options.companyLinkedin } : {}),
+      ...(options?.companyWebsite ? { companyWebsite: options.companyWebsite } : {}),
+      ...(options?.companyDomain ? { companyDomain: options.companyDomain } : {}),
+      ...(options?.hiringQuery ? { hiringQuery: options.hiringQuery } : {}),
+      ...(options?.referralQuery ? { referralQuery: options.referralQuery } : {}),
+    },
+    95_000,
+  );
+}
+
+export function composeLinkedInViaExtension(
+  userId: string,
+  linkedinUrl: string,
+  text: string,
+): Promise<LinkedInComposeTabResult> {
+  return sendToExtension('COMPOSE_LINKEDIN_DRAFT', { userId, linkedinUrl, text }, 25_000);
+}
+
+export function subscribeOutreachContactSelection(listener: () => void): () => void {
+  const handler = (event: MessageEvent) => {
+    if (event.source !== window || event.origin !== window.location.origin) return;
+    if (event.data?.source === EXT_SOURCE && ['OUTREACH_CONTACT_SELECTION_READY', 'BRIDGE_READY'].includes(event.data.type)) listener();
+  };
+  window.addEventListener('message', handler);
+  window.addEventListener('focus', listener);
+  return () => {
+    window.removeEventListener('message', handler);
+    window.removeEventListener('focus', listener);
+  };
 }
 
 export async function pingExtension(

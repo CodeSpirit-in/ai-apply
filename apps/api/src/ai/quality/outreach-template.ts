@@ -299,7 +299,7 @@ function openerFor(params: OutreachDraftParams): string {
   const { target, specific } = describeTarget(params);
   switch (params.intent) {
     case 'REFERRAL':
-      return `I'm interested in ${target}.`;
+      return `I'm interested in ${target}.${params.recipientRole ? ` I thought your perspective as ${withArticle(params.recipientRole)} would help.` : ''}`;
     case 'FOLLOW_UP':
       return `I'm following up on my earlier message about ${target}.`;
     case 'THANK_YOU':
@@ -327,11 +327,15 @@ function askFor(params: OutreachDraftParams): string {
   const { specific } = describeTarget(params);
   const banned = params.profile.preferences?.writing?.bannedPhrases;
   const cold = specific
-    ? ['Would you be open to a short call about the role?', 'Who handles hiring for this role?']
+    ? /recruit|talent|human resources|\bhr\b/i.test(params.recipientRole || '')
+      ? ['Are you the right person to review my application for this role?', 'Who handles hiring for this role?']
+      : params.recipientRole
+        ? ['Would you take a look at my background for this opening?', 'Who handles hiring for this role?']
+        : ['Would you be open to a short call about the role?', 'Who handles hiring for this role?']
     : ['Is your team hiring for this kind of work?', 'Who handles hiring on your team?'];
   switch (params.intent) {
     case 'REFERRAL':
-      return pickAllowed(['Would you feel comfortable referring me?', 'Could I ask for a referral?'], banned);
+      return pickAllowed(['If referrals are open for this role, would you feel comfortable passing my profile along?', 'Would you consider referring me for this role?'], banned);
     case 'FOLLOW_UP':
       return pickAllowed(['Is there anything else I can send that would help?', 'Can I send anything else?'], banned);
     case 'THANK_YOU':
@@ -386,12 +390,24 @@ function buildLinkedInDraft(
   const roleWords = words(params.roleTitle || '');
   const postWords = new Set(words(params.context || ''));
   const onTopicPost = params.contextKind === 'POST' && roleWords.length > 0 && roleWords.every((word) => postWords.has(word));
+  const matchedHint = skills.slice(0, 2).join(' and ');
+  const isExecRecipient = /\b(?:cto|ceo|chief technology officer|chief executive officer|co-?founder|founder)\b/i.test(params.recipientRole || '');
   const openers: Record<NonNullable<OutreachDraftParams['intent']>, string[]> = {
     COLD: [
-      onTopicPost && voice !== 'direct' ? `I saw your post about ${target}.` : `I'm interested in ${target}.`,
+      onTopicPost && voice !== 'direct'
+        ? `I saw your post about ${target}.`
+        : isExecRecipient
+          ? `Applying for ${target} and wanted to reach out directly.`
+          : `I'm interested in ${target}.`,
       `I'm interested in ${short}.`,
     ],
-    REFERRAL: [`I'm interested in ${target}.`, `I'm interested in ${short}.`],
+    REFERRAL: [
+      params.recipientRole
+        ? `${hello ? 's' : 'S'}aw your work as ${withArticle(params.recipientRole)} — I'm applying for ${target}.`
+        : `I'm applying for ${target}.`,
+      `I'm interested in ${target}.`,
+      `I'm interested in ${short}.`,
+    ],
     FOLLOW_UP: [`I'm following up on my message about ${target}.`, `Following up on ${short}.`],
     THANK_YOU: [`Thanks for speaking with me about ${target}.`, 'Thanks for speaking with me.'],
     REPLY: ['Thanks for getting back to me.'],
@@ -400,18 +416,27 @@ function buildLinkedInDraft(
     COLD: note
       ? [warm ? 'Would you be open to connecting?' : 'Could we connect?', 'Could we connect?']
       : specific
-        ? [warm ? 'Would it help if I sent my resume?' : 'Could I send you my resume?', 'Who handles this role?']
+        ? isExecRecipient
+          ? ['Open to a quick 10-min chat if relevant?', 'Would it help if I sent my resume?']
+          : [warm ? 'Would it help if I sent my resume?' : 'Could I send you my resume?', 'Who handles this role?']
         : ['Is your team hiring at the moment?', 'Who handles hiring?'],
-    REFERRAL: ['Would you be comfortable referring me?', 'Could I ask for a referral?'],
+    REFERRAL: note
+      ? ['Would you be open to connecting?', 'Could we connect?']
+      : ['If referrals are open, would you feel comfortable referring me?', 'Would you be comfortable referring me for this role?', 'Are employee referrals open for this role?'],
     FOLLOW_UP: ['Is there anything else I can share?', 'Could I send anything else?'],
     THANK_YOU: ["I'd be glad to continue the conversation.", 'I appreciate your time.'],
     REPLY: ['Is there anything else I can share?', 'What else would help?'],
   };
+  const skillEvidence = matchedHint ? `I work with ${matchedHint}.` : skill;
+  const noteEvidence = intent === 'THANK_YOU' || intent === 'REPLY'
+    ? ['']
+    : [skillEvidence, ...evidence];
+  const proofList = note ? noteEvidence : evidence;
   const ask = pickAllowed(questions[intent], banned);
   const alternateAsks = [...new Set([ask, ...questions[intent].filter((text) => checkStyle(text, { bannedPhrases: banned, checkRhythm: false }).ok)])];
   // Whole variants keep the context and the ask intact, even in a small composer.
   for (const opener of [...new Set(openers[intent])]) {
-    for (const proof of [...new Set(evidence)].filter((text) => checkStyle(text, { bannedPhrases: banned, checkRhythm: false }).ok)) {
+    for (const proof of [...new Set(proofList)].filter((text) => checkStyle(text, { bannedPhrases: banned, checkRhythm: false }).ok)) {
       for (const question of alternateAsks) {
         const body = note
           ? [hello, opener, proof, question].filter(Boolean).join(' ')
@@ -462,7 +487,7 @@ export function buildTemplateOutreach(params: OutreachDraftParams): OutreachDraf
   const introduces = !params.intent || params.intent === 'COLD' || params.intent === 'REFERRAL';
   const years = profile.experienceYears ?? 0;
   const about = !introduces ? '' : headline ? `I'm ${withArticle(headline)}.` : years >= 1 ? `I have ${years} years of experience.`.replace(/^I have 1 years/, 'I have 1 year') : '';
-  const skillLine = skills.length ? `I work with ${skills.join(', ')}.` : '';
+  const skillLine = skills.length ? `Relevant toolkit: ${skills.join(', ')}.` : '';
 
   // ---- email ------------------------------------------------------------------------------------------------------
   const role = params.roleTitle?.trim();
@@ -494,14 +519,20 @@ export function buildTemplateOutreach(params: OutreachDraftParams): OutreachDraf
   )
     .filter(Boolean)
     .slice(0, 2);
-  const middle = evidence.length > 0 ? evidence.map((line) => `• ${line}`).join('\n') : skillLine;
+  const middle = evidence.length > 0
+    ? [
+        ...evidence.map((line) => `• ${line}`),
+        ...(facts.relevantSkills.length >= 2 && introduces ? [`\nMatched skills: ${facts.relevantSkills.slice(0, 5).join(', ')}`] : []),
+      ].join('\n')
+    : skillLine;
   const attachment = introduces && params.attachResume !== false ? "I've attached my resume." : '';
+  const roleUrl = params.applicationUrl ? `Role link: ${params.applicationUrl}` : '';
   const signature =
     profile.preferences?.writing?.signature?.trim() ||
     ['Best regards,', name, [profile.phone, profile.email].filter(Boolean).join(' | '), profile.linkedinUrl ? `LinkedIn: ${profile.linkedinUrl}` : '']
       .filter(Boolean)
       .join('\n');
-  const body = [hi, opener, evidence.length ? '' : about, middle, attachment, ask, signature].filter(Boolean).join('\n\n').trim();
+  const body = [hi, opener, evidence.length ? '' : about, middle, roleUrl, attachment, ask, signature].filter(Boolean).join('\n\n').trim();
   return { subject, body };
 }
 

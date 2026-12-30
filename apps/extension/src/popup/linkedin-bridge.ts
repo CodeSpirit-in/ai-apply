@@ -33,7 +33,7 @@ function bridgeFile(): string {
   return `${dir}linkedin-inject.js`;
 }
 
-type Method = 'readChat' | 'compose' | 'send' | 'selection' | 'page';
+type Method = 'readChat' | 'compose' | 'send' | 'selection' | 'hiringPost' | 'page';
 
 const NO_BRIDGE = 'JobSpirit could not attach to this LinkedIn tab. Reload the extension, refresh the LinkedIn page once, and try again.';
 
@@ -54,6 +54,9 @@ async function callBridge<T>(tabId: number, method: Method, args: unknown[]): Pr
   const [out] = await chrome.scripting.executeScript({
     target: { tabId },
     func: async (m: string, a: unknown[]) => {
+      if (m === 'hiringPost' && (location.protocol !== 'https:' || !/(^|\.)linkedin\.com$/i.test(location.hostname))) {
+        return { __bridgeError: 'Open a LinkedIn post in the active tab and highlight its text first.' };
+      }
       const api = (window as unknown as { __apLinkedIn?: Record<string, (...x: unknown[]) => unknown> }).__apLinkedIn;
       if (!api || typeof api[m] !== 'function') return { __missing: true };
       try {

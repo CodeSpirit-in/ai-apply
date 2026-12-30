@@ -5,6 +5,8 @@
 import { readOpenChat } from './linkedin-chat';
 import { composeLinkedInMessage, peekComposeTarget, sendLinkedInMessage } from './linkedin-compose';
 import { extractOutreachContext } from './outreach-extract';
+import { readHiringPostSelection } from './hiring-post-selection';
+import { scanCareerContactsPage } from './career-contact-extract';
 
 import { composeGmailDraft } from './gmail-compose';
 
@@ -17,7 +19,9 @@ declare global {
       compose: (text: string, onlyIf?: string) => ReturnType<typeof composeLinkedInMessage>;
       send: () => ReturnType<typeof sendLinkedInMessage>;
       selection: () => string;
+      hiringPost: () => ReturnType<typeof readHiringPostSelection>;
       page: () => ReturnType<typeof extractOutreachContext>;
+      scanContacts: (mode: 'company' | 'company-about' | 'linkedin-people' | 'rocketreach', company: string) => ReturnType<typeof scanCareerContactsPage>;
     };
   }
 }
@@ -32,5 +36,7 @@ window.__apLinkedIn = {
   compose: (text, onlyIf) => composeLinkedInMessage(document, text, onlyIf),
   send: () => sendLinkedInMessage(document),
   selection: () => (window.getSelection()?.toString() || '').trim().slice(0, 6000),
+  hiringPost: () => readHiringPostSelection(document),
   page: () => extractOutreachContext(document, window.location),
+  scanContacts: (mode, company) => scanCareerContactsPage(document, mode, company),
 };

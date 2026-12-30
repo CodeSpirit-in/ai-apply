@@ -449,6 +449,177 @@ export interface CustomQuestionField {
 
 export type JobApprovalStatus = 'APPROVED' | 'PENDING_APPROVAL' | 'REJECTED';
 
+export type CareerEmailStatus = 'verified' | 'published' | 'catch_all' | 'likely_pattern' | 'unavailable';
+
+export interface CareerContactEmailResult {
+  name: string;
+  title?: string;
+  email?: string;
+  status: CareerEmailStatus;
+  confidence: number;
+  evidence: string;
+  alternates: string[];
+  pattern?: string;
+}
+
+export interface CareerCompanyInbox {
+  email: string;
+  status: 'verified' | 'published' | 'catch_all' | 'likely_pattern';
+  label: string;
+  sourceUrl?: string;
+  confidence: number;
+}
+
+export interface CareerPublicFounder {
+  name: string;
+  title: string;
+  email?: string;
+  emailStatus?: CareerEmailStatus;
+  emailConfidence?: number;
+  emailEvidence?: string;
+  emailAlternates?: string[];
+  sourceUrl?: string;
+}
+
+export interface CareerEmailEnrichmentResult {
+  company: string;
+  domain?: string;
+  websiteUrl?: string;
+  companyLinkedin?: string;
+  domainSource?: 'user' | 'website' | 'discovered';
+  domainEvidence?: string;
+  acceptAll: boolean | null;
+  pattern?: string;
+  mxHost?: string | null;
+  smtpAvailable: boolean;
+  blockedReason?: 'ip_policy' | 'greylisted' | 'rate_limited' | null;
+  companyInboxes: CareerCompanyInbox[];
+  publicFounders: CareerPublicFounder[];
+  results: CareerContactEmailResult[];
+  notes: string[];
+}
+
+export interface ApplicationOutreachPosting {
+  url: string;
+  company: string;
+  role: string;
+  description: string;
+  companyLinkedin?: string;
+  companyWebsite?: string;
+  companyDomain?: string;
+}
+
+export interface CareerOutreachScan {
+  posting: ApplicationOutreachPosting;
+  roles: ApplicationOutreachPosting[];
+  source: 'posting' | 'board' | 'listings' | 'manual';
+}
+
+export interface ApplicationOutreachContact {
+  id: string;
+  name: string;
+  title: string;
+  track: 'HIRING' | 'REFERRAL';
+  linkedinUrl?: string;
+  workEmail?: string;
+  emailStatus?: CareerEmailStatus;
+  emailEvidence?: string;
+  emailAlternates?: string[];
+  emailConfidence?: number;
+  source?: 'RocketReach API' | 'RocketReach tab' | 'LinkedIn tab' | 'Company website' | 'Manual';
+  reason?: string;
+}
+
+export interface ApplicationOutreachDiscovery {
+  contacts: ApplicationOutreachContact[];
+  alternateHiringContacts: ApplicationOutreachContact[];
+  alternateReferralContacts?: ApplicationOutreachContact[];
+  companyLinkedin?: string;
+}
+
+export interface CareerChromeScanStep {
+  step: 'company' | 'linkedin-hiring' | 'linkedin-referral' | 'rocketreach';
+  label: string;
+  state: 'DONE' | 'EMPTY' | 'NEEDS_LOGIN' | 'NEEDS_VERIFICATION' | 'FAILED';
+  found: number;
+  message?: string;
+}
+
+export interface CareerCompanyCandidate {
+  url: string;
+  label: string;
+  subtitle?: string;
+}
+
+export interface CareerScannedPerson {
+  name: string;
+  title: string;
+  company?: string;
+  linkedinUrl?: string;
+  workEmail?: string;
+  source?: 'LinkedIn tab' | 'RocketReach tab';
+}
+
+export interface CareerOutreachClickStep {
+  step: number;
+  label: string;
+  url: string;
+  reason: string;
+}
+
+export interface CareerOutreachDecision {
+  name: string;
+  title: string;
+  linkedinUrl?: string;
+  workEmail?: string;
+  action: 'APPLY_COLD' | 'REFERRAL' | 'SKIP';
+  channel: 'EMAIL_AND_LINKEDIN' | 'LINKEDIN_DM' | 'CONNECTION_NOTE' | 'NONE';
+  reason: string;
+}
+
+export interface CareerOutreachPlan {
+  companyBrand: string;
+  companyLinkedin?: string;
+  hiringKeywords: string[];
+  referralKeywords: string[];
+  whereToClick: CareerOutreachClickStep[];
+  whoToContact: CareerOutreachDecision[];
+  summary: string;
+  usedAi: boolean;
+}
+
+export interface CareerChromeScanResult {
+  companyLinkedin?: string;
+  companyWebsite?: string;
+  companyDomain?: string;
+  companyCandidates?: CareerCompanyCandidate[];
+  scannedPeople?: CareerScannedPerson[];
+  contacts: ApplicationOutreachContact[];
+  alternateHiringContacts: ApplicationOutreachContact[];
+  alternateReferralContacts: ApplicationOutreachContact[];
+  steps: CareerChromeScanStep[];
+  pausedForAuth?: boolean;
+}
+
+export interface LinkedInComposeTabResult {
+  ok: boolean;
+  opened: boolean;
+  stage?: 'message' | 'connect-note' | 'none';
+  typed?: boolean;
+  truncatedTo?: number;
+  reason?: string;
+}
+
+export interface ApplicationOutreachBrowserSelection {
+  id: string;
+  source: 'LinkedIn' | 'RocketReach';
+  text: string;
+  name?: string;
+  title?: string;
+  workEmails: string[];
+  linkedinUrl?: string;
+}
+
 export interface JobDetails {
   externalJobId?: string;
   companyName: string;

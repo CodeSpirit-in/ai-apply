@@ -28,7 +28,7 @@ import {
   summarizeSmtpDiagnostic,
   verifyWithApi,
 } from '../src/email-tools/email-verify';
-import { extractEmails, extractPeople, inferPattern, localFor, matchSiteEvidence, robotsAllows } from '../src/email-tools/email-scrape';
+import { extractCompanyLinkedin, extractEmails, extractFoundersFromText, extractPeople, inferPattern, localFor, matchSiteEvidence, robotsAllows } from '../src/email-tools/email-scrape';
 import { EmailToolsService } from '../src/email-tools/email-tools.module';
 
 const mx = dns.resolveMx as jest.Mock;
@@ -260,6 +260,32 @@ describe('scraping', () => {
     expect(inferPattern(['jane.doe', 'sales'], people)).toBe('first.last');
     expect(inferPattern(['sales', 'info'], people)).toBeNull();
     expect(localFor('flast', { first: 'Jane', last: 'Doe' })).toBe('jdoe');
+  });
+  it('extracts founders from about-page prose and ignores investors at other companies', () => {
+    const aboutHtml =
+      '<p>It also backed by stalwarts like Kevin Lin who is the co-founder at Twitch. ' +
+      'It was started in June 2018 by IITian&#8217;s Jani Pasha and Vipul Chaudhary. ' +
+      'Jane Doe, Co-Founder &amp; CEO spoke about the mission.</p>';
+    expect(extractFoundersFromText(aboutHtml)).toEqual([
+      { name: 'Jani Pasha', title: 'Founder' },
+      { name: 'Vipul Chaudhary', title: 'Founder' },
+      { name: 'Jane Doe', title: 'Co-Founder & CEO' },
+    ]);
+  });
+  it('extracts the company LinkedIn URL from footer links and skips investor/partner links', () => {
+    const html = `
+      <footer>
+        <a href="https://www.linkedin.com/company/sequoia-capital">Backed by Sequoia</a>
+        <a href="https://in.linkedin.com/company/lokal-app/">Lokal LinkedIn</a>
+        <a href="https://www.linkedin.com/company/lokal-app">Follow us</a>
+      </footer>`;
+    expect(extractCompanyLinkedin(html, 'getlokalapp.com')).toBe('https://www.linkedin.com/company/lokal-app');
+    expect(
+      extractCompanyLinkedin(
+        '<a href="https://www.linkedin.com/company/investor-a">A</a><a href="https://www.linkedin.com/company/investor-b">B</a>',
+        'getlokalapp.com',
+      ),
+    ).toBeUndefined();
   });
   it('honours robots.txt', () => {
     const robots = 'User-agent: *\nDisallow: /team\nAllow: /contact';
