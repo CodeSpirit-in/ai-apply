@@ -8,10 +8,11 @@ type FooterLink = [label: string, href: string];
 const PRODUCT_LINKS: FooterLink[] = [
   ['How it works', '/#how'],
   ['ATS resume checker', '/ats-checker'],
+  ['Compare JobSpirit', '/compare'],
   ['Supported sites', '/#sites'],
   ['Proof', '/#proof'],
   ['Pricing', '/pricing'],
-  ['Questions', '/#faq'],
+  ['FAQ', '/faq'],
   ['Sign in', '/login'],
 ];
 

@@ -14,6 +14,8 @@ export function SiteHeader() {
         <nav className="lp-nav" aria-label="Main">
           <Link href="/features">Features</Link>
           <Link href="/ats-checker">ATS Checker</Link>
+          <Link href="/compare">Compare</Link>
+          <Link href="/faq">FAQ</Link>
           <Link href="/pricing">Pricing</Link>
         </nav>
         <div className="lp-actions">

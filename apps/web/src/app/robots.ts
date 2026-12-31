@@ -5,6 +5,8 @@ const ALLOW_PUBLIC = [
   '/',
   '/features',
   '/ats-checker',
+  '/compare',
+  '/faq',
   '/pricing',
   '/login',
   '/privacy',

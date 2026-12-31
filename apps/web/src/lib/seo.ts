@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import { CHROME_WEB_STORE_URL, PLAN_LIMITS, PRICING_CATALOG } from '@applypilot/config';
-import { FAQ, FEATURE_GROUPS, SUPPORTED_SITES } from '@/components/landing/landing-data';
+import { FAQ, FEATURE_GROUPS, STEPS, SUPPORTED_SITES } from '@/components/landing/landing-data';
 import { featurePath } from './feature-links';
 import type { FeaturePage } from './feature-pages';
 
@@ -91,6 +91,8 @@ export function buildSiteNavigationJsonLd(siteUrl: string) {
   const items: Array<[name: string, path: string]> = [
     ['Features', '/features'],
     ['Free ATS Resume Checker', '/ats-checker'],
+    ['Compare JobSpirit', '/compare'],
+    ['FAQ', '/faq'],
     ['Free Auto Apply', '/features/free-auto-apply-jobs'],
     ['LinkedIn Auto Apply', '/features/linkedin-auto-apply'],
     ['Recruiter Email Finder', '/features/recruiter-email-finder'],
@@ -103,6 +105,24 @@ export function buildSiteNavigationJsonLd(siteUrl: string) {
       '@type': 'SiteNavigationElement',
       name,
       url: `${siteUrl}${path}`,
+    })),
+  };
+}
+
+export function buildHowToJsonLd(siteUrl: string) {
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'HowTo',
+    name: 'How to apply to jobs faster with JobSpirit in Chrome',
+    description:
+      'Set up your profile once, discover roles, tailor your resume truthfully, autofill forms in Chrome, and review before submitting.',
+    totalTime: 'PT3M',
+    step: STEPS.map((s, idx) => ({
+      '@type': 'HowToStep',
+      position: idx + 1,
+      name: s.title,
+      text: s.body,
+      url: `${siteUrl}/#how`,
     })),
   };
 }

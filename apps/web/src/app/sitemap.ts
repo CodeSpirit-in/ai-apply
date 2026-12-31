@@ -12,6 +12,8 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { url: `${siteUrl}/`, lastModified: CONTENT_UPDATED, changeFrequency: 'weekly', priority: 1 },
     { url: `${siteUrl}/features`, lastModified: CONTENT_UPDATED, changeFrequency: 'weekly', priority: 0.9 },
     { url: `${siteUrl}/ats-checker`, lastModified: CONTENT_UPDATED, changeFrequency: 'weekly', priority: 0.9 },
+    { url: `${siteUrl}/compare`, lastModified: CONTENT_UPDATED, changeFrequency: 'monthly', priority: 0.85 },
+    { url: `${siteUrl}/faq`, lastModified: CONTENT_UPDATED, changeFrequency: 'weekly', priority: 0.85 },
     { url: `${siteUrl}/pricing`, lastModified: CONTENT_UPDATED, changeFrequency: 'monthly', priority: 0.85 },
     { url: `${siteUrl}/login`, lastModified: CONTENT_UPDATED, changeFrequency: 'monthly', priority: 0.8 },
     ...FEATURE_LINKS.map((f) => ({

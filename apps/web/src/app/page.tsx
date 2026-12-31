@@ -2,6 +2,7 @@ import { HomeClient } from '@/components/home-client';
 import { JsonLd } from '@/components/json-ld';
 import {
   buildFaqJsonLd,
+  buildHowToJsonLd,
   buildOrganizationJsonLd,
   buildSiteNavigationJsonLd,
   buildSoftwareApplicationJsonLd,
@@ -26,6 +27,7 @@ export default function HomePage() {
       <JsonLd data={buildWebSiteJsonLd(siteUrl)} />
       <JsonLd data={buildSoftwareApplicationJsonLd(siteUrl)} />
       <JsonLd data={buildSiteNavigationJsonLd(siteUrl)} />
+      <JsonLd data={buildHowToJsonLd(siteUrl)} />
       <JsonLd data={buildFaqJsonLd()} />
       <HomeClient />
     </>

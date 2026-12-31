@@ -25,8 +25,9 @@ const NAV = [
   { href: '#how', label: 'How it works' },
   { href: '/features', label: 'Features' },
   { href: '/ats-checker', label: 'ATS Checker' },
+  { href: '/compare', label: 'Compare' },
+  { href: '/faq', label: 'FAQ' },
   { href: '/pricing', label: 'Pricing' },
-  { href: '#faq', label: 'FAQ' },
 ];
 
 function Header() {

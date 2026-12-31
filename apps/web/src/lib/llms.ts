@@ -50,6 +50,8 @@ ${pricing()}
 - [Home](${site}/): product overview, FAQ, and Chrome extension install link
 - [Features](${site}/features): all feature guides
 - [Free ATS Resume Checker](${site}/ats-checker): instant no-signup ATS score and keyword fixes
+- [Compare JobSpirit](${site}/compare): JobSpirit vs mass auto-apply bots vs manual applying
+- [FAQ Hub](${site}/faq): categorized answers on autofill, ATS, Career Outreach, BYOK, INR pricing, and privacy
 - [Pricing](${site}/pricing): Free, Starter, Pro, and Max plans and limits in INR
 - [Sign in / Sign up](${site}/login): create a free JobSpirit account
 - [Privacy policy](${site}/privacy): data handling, Manifest V3 security, and 30-day account deletion
@@ -96,5 +98,9 @@ ${features.join('\n\n')}
 ## General questions
 
 ${FAQ.map((f) => `### ${f.q}\n\n${f.a}`).join('\n\n')}
+
+## How JobSpirit compares
+- vs Mass auto-apply bots: JobSpirit is review-first by default, verifies tailored bullets against real experience, supports both global ATS portals and Indian portals (Naukri, Internshala, Keka, Darwinbox, Zoho Recruit, Unstop), includes a free no-signup ATS checker (${site}/ats-checker), pairs applications with CEO/CTO/HM/HR/referral outreach, pauses cleanly on CAPTCHAs, supports BYOK, and offers transparent INR plans (${site}/compare).
+- vs Manual applying: Eliminates repeated form typing and manual resume tweaks across 1,000+ career pages while keeping final submit and send clicks under user control.
 `;
 }

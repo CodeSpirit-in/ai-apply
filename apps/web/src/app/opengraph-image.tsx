@@ -1,11 +1,13 @@
 import { ImageResponse } from 'next/og';
+import { PRICING_CATALOG } from '@applypilot/config';
 
 export const runtime = 'nodejs';
-export const alt = 'JobSpirit — Free Auto Apply & AI Job Application Assistant';
+export const alt = 'JobSpirit: Free Auto Apply & AI Job Application Assistant';
 export const size = { width: 1200, height: 630 };
 export const contentType = 'image/png';
 
 export default function OpenGraphImage() {
+  const starter = PRICING_CATALOG[0];
   return new ImageResponse(
     (
       <div
@@ -56,19 +58,19 @@ export default function OpenGraphImage() {
             Free auto apply &amp; tailored resumes in your own Chrome.
           </div>
           <div style={{ fontSize: 25, color: '#d4d4d8', lineHeight: 1.4 }}>
-            Apply faster across 1000+ company career sites with truthful ATS resumes, grounded answers, and recruiter outreach.
+            Apply faster across 1,000+ company career sites with truthful ATS resumes, grounded answers, and recruiter outreach.
           </div>
         </div>
 
         <div style={{ display: 'flex', gap: 14, fontSize: 19, color: '#d4d4d8' }}>
           <span style={{ border: '1px solid #3f3f46', borderRadius: 999, padding: '8px 18px' }}>
-            Free Daily Tier (INR 0)
+            Free Daily Plan (INR 0)
           </span>
           <span style={{ border: '1px solid #3f3f46', borderRadius: 999, padding: '8px 18px' }}>
-            Student Plan INR 49/mo
+            {starter.name} Plan INR {starter.monthlyInr}/mo
           </span>
           <span style={{ border: '1px solid #3f3f46', borderRadius: 999, padding: '8px 18px' }}>
-            1000+ Companies &amp; 12+ Startup Boards
+            1,000+ Career Sites &amp; 12+ Startup Boards
           </span>
         </div>
       </div>
