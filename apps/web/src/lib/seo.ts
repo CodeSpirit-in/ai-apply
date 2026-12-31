@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { PLAN_LIMITS, PRICING_CATALOG } from '@applypilot/config';
+import { CHROME_WEB_STORE_URL, PLAN_LIMITS, PRICING_CATALOG } from '@applypilot/config';
 import { FAQ, FEATURE_GROUPS, SUPPORTED_SITES } from '@/components/landing/landing-data';
 import { featurePath } from './feature-links';
 import type { FeaturePage } from './feature-pages';
@@ -54,10 +54,21 @@ export function buildOrganizationJsonLd(siteUrl: string) {
     name: 'JobSpirit',
     alternateName: ['Job Spirit', 'JobSpirit AI'],
     url: siteUrl,
-    logo: `${siteUrl}/icon-192.png`,
-    email: 'contact@codespirit.in',
+    logo: {
+      '@type': 'ImageObject',
+      url: `${siteUrl}/icon-192.png`,
+      width: 192,
+      height: 192,
+    },
+    sameAs: [CHROME_WEB_STORE_URL],
+    contactPoint: {
+      '@type': 'ContactPoint',
+      contactType: 'customer support',
+      url: `${siteUrl}/#feedback`,
+      availableLanguage: ['English', 'Hindi'],
+    },
     description:
-      'JobSpirit is a free auto apply and AI job application assistant with a Chrome extension that tailors resumes truthfully, fills applications on 1000+ company career sites, finds startup roles, and checks recruiter emails.',
+      'JobSpirit is a free auto apply and AI job application assistant with a Chrome extension that tailors resumes truthfully, fills applications on 1,000+ company career sites, finds startup roles, and checks recruiter emails.',
   };
 }
 
@@ -67,12 +78,32 @@ export function buildWebSiteJsonLd(siteUrl: string) {
     '@type': 'WebSite',
     '@id': `${siteUrl}/#website`,
     name: 'JobSpirit',
-    alternateName: 'Job Spirit',
+    alternateName: ['Job Spirit', 'JobSpirit AI', 'jobspirit.shivamtiwari.me'],
     publisher: { '@id': `${siteUrl}/#organization` },
     url: siteUrl,
     inLanguage: 'en-IN',
     description:
-      'JobSpirit workspace and Chrome extension to free auto apply to jobs across 1000+ company career pages & ATS portals, tailor resumes truthfully, search 12+ YC/Wellfound VC boards, and verify recruiter emails.',
+      'JobSpirit workspace and Chrome extension to auto apply to jobs across 1,000+ company career pages & ATS portals, tailor resumes truthfully, search 12+ YC/Wellfound VC boards, check ATS scores, and verify recruiter emails.',
+  };
+}
+
+export function buildSiteNavigationJsonLd(siteUrl: string) {
+  const items: Array<[name: string, path: string]> = [
+    ['Features', '/features'],
+    ['Free ATS Resume Checker', '/ats-checker'],
+    ['Free Auto Apply', '/features/free-auto-apply-jobs'],
+    ['LinkedIn Auto Apply', '/features/linkedin-auto-apply'],
+    ['Recruiter Email Finder', '/features/recruiter-email-finder'],
+    ['Pricing', '/pricing'],
+    ['Sign In', '/login'],
+  ];
+  return {
+    '@context': 'https://schema.org',
+    '@graph': items.map(([name, path]) => ({
+      '@type': 'SiteNavigationElement',
+      name,
+      url: `${siteUrl}${path}`,
+    })),
   };
 }
 
@@ -112,8 +143,12 @@ export function buildSoftwareApplicationJsonLd(siteUrl: string) {
     publisher: { '@id': `${siteUrl}/#organization` },
     applicationCategory: 'BusinessApplication',
     operatingSystem: 'Google Chrome, Web',
+    browserRequirements: 'Google Chrome',
     isAccessibleForFree: true,
     url: siteUrl,
+    downloadUrl: CHROME_WEB_STORE_URL,
+    installUrl: CHROME_WEB_STORE_URL,
+    sameAs: [CHROME_WEB_STORE_URL],
     image: `${siteUrl}/opengraph-image`,
     description:
       'JobSpirit is a free auto apply and AI job search workspace + Chrome autofill extension for tailoring ATS resumes honestly, filling 1000+ company career portals (Greenhouse, Lever, Ashby, Workday, LinkedIn, Naukri, Internshala, Wellfound), writing cover letters, and verifying recruiter emails.',

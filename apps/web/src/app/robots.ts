@@ -4,6 +4,7 @@ import { getSiteUrl } from '@/lib/seo';
 const ALLOW_PUBLIC = [
   '/',
   '/features',
+  '/ats-checker',
   '/pricing',
   '/login',
   '/privacy',
@@ -11,6 +12,10 @@ const ALLOW_PUBLIC = [
   '/llms.txt',
   '/llms-full.txt',
   '/favicon.ico',
+  '/favicon-32x32.png',
+  '/favicon-48x48.png',
+  '/icon-192.png',
+  '/apple-icon',
   '/icon.svg',
   '/logo.svg',
   '/manifest.webmanifest',

@@ -7,6 +7,7 @@ type FooterLink = [label: string, href: string];
 
 const PRODUCT_LINKS: FooterLink[] = [
   ['How it works', '/#how'],
+  ['ATS resume checker', '/ats-checker'],
   ['Supported sites', '/#sites'],
   ['Proof', '/#proof'],
   ['Pricing', '/pricing'],
@@ -16,7 +17,7 @@ const PRODUCT_LINKS: FooterLink[] = [
 
 const COMPANY_LINKS: FooterLink[] = [
   ['Feedback', '/#feedback'],
-  ['Contact', 'mailto:contact@codespirit.in'],
+  ['Contact', '/#feedback'],
   ['Privacy policy', '/privacy'],
   ['Terms of service', '/terms'],
   ['AI guide', '/llms.txt'],
@@ -73,7 +74,7 @@ export function SiteFooter() {
         </svg>
         <div className="lp-foot-end">
           <span>© {new Date().getFullYear()} JobSpirit. All rights reserved.</span>
-          <span>JobSpirit by CodeSpirit</span>
+          <span>JobSpirit · Web &amp; Chrome extension</span>
         </div>
       </div>
     </footer>

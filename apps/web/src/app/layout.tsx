@@ -22,10 +22,11 @@ export const metadata: Metadata = {
   category: 'Careers & Productivity Software',
   icons: {
     icon: [
+      { url: '/favicon-48x48.png', type: 'image/png', sizes: '48x48' },
+      { url: '/icon-192.png', type: 'image/png', sizes: '192x192' },
       { url: '/favicon.ico', sizes: '32x32' },
       { url: '/icon.svg', type: 'image/svg+xml' },
       { url: '/favicon-32x32.png', type: 'image/png', sizes: '32x32' },
-      { url: '/icon-192.png', type: 'image/png', sizes: '192x192' },
     ],
     shortcut: ['/favicon.ico'],
     apple: [{ url: '/apple-icon', sizes: '180x180', type: 'image/png' }],

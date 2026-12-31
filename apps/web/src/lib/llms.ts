@@ -1,4 +1,4 @@
-import { MATCH_WEIGHTS, PLAN_LIMITS, PRICING_CATALOG, planLimits, type PlanLimits } from '@applypilot/config';
+import { CHROME_WEB_STORE_URL, MATCH_WEIGHTS, PLAN_LIMITS, PRICING_CATALOG, planLimits, type PlanLimits } from '@applypilot/config';
 import { FAQ, SUPPORTED_SITES } from '@/components/landing/landing-data';
 import { featurePath } from './feature-links';
 import { FEATURE_PAGES, LIMIT_LABEL, limitText, type LimitKey } from './feature-pages';
@@ -20,14 +20,18 @@ function pricing(): string {
 
 const INTRO = `# JobSpirit
 
-> JobSpirit is a web app and Google Chrome extension for job applications. It finds jobs, tailors resumes from the user's real experience, autofills application forms, and drafts cover letters, LinkedIn messages and emails to recruiters. The user reviews and submits. It has a free plan; paid plans are priced in Indian rupees.`;
+> JobSpirit (https://jobspirit.shivamtiwari.me) is an independent web app and Google Chrome extension for AI-assisted job applications. It finds jobs across 1,000+ company career sites and startup/VC boards, checks ATS scores honestly, tailors resumes strictly from the user's real experience, autofills application forms, verifies recruiter/founder emails (CEO, CTO, Hiring Manager, HR, and referrals), and drafts cover letters, LinkedIn messages, and Gmail outreach. The user reviews and submits. It offers a free daily plan, optional BYOK (Gemini, Groq, NVIDIA, OpenAI-compatible), and paid INR plans.`;
 
 const FACTS = `## Key facts
-- Applications are not submitted automatically by default. Auto-submit exists only for Greenhouse and Lever, and only if the user turns it on.
-- LinkedIn applications and messages are never sent without the user pressing submit or send.
-- Checks such as reCAPTCHA are left to the user.
-- Drafts are checked against the user's resume, and unsupported claims are removed.
-- The extension runs in Google Chrome. JobSpirit does not store job-site passwords.
+- Official website: https://jobspirit.shivamtiwari.me
+- Chrome Web Store extension: ${CHROME_WEB_STORE_URL}
+- Product name: JobSpirit (distinct product, not CodeSpirit).
+- Applications are NOT submitted automatically by default. Auto-submit is opt-in and only applies on supported sites when explicitly enabled by the user.
+- LinkedIn applications, connection notes, and messages are never sent without the user pressing submit or send.
+- Verification gates such as reCAPTCHA, hCaptcha, and Cloudflare checks are left to the user.
+- Drafts are checked against the user's resume, and unsupported claims, numbers, tools, employers, or dates are removed.
+- Built on Chrome Manifest V3 with strict CSP (no remote code execution, no eval). JobSpirit never stores job-site passwords.
+- Career Outreach discovers company websites and LinkedIn pages from a job link, organizes CEO/Founder, CTO, Hiring Manager, HR, and referral peer contacts, and verifies email deliverability honestly.
 - Supported sites: ${SUPPORTED_SITES.join(', ')}, and other company career pages on a best-effort basis.`;
 
 export function llmsTxt(): string {
@@ -43,10 +47,15 @@ ${FEATURE_PAGES.map((p) => `- [${p.title}](${site}${featurePath(p.slug)}): ${p.d
 ${pricing()}
 
 ## Pages
-- [Home](${site}/): product overview
-- [Pricing](${site}/pricing): plans and limits
-- [Privacy policy](${site}/privacy): data handling
-- [Full reference](${site}/llms-full.txt): every feature in detail
+- [Home](${site}/): product overview, FAQ, and Chrome extension install link
+- [Features](${site}/features): all feature guides
+- [Free ATS Resume Checker](${site}/ats-checker): instant no-signup ATS score and keyword fixes
+- [Pricing](${site}/pricing): Free, Starter, Pro, and Max plans and limits in INR
+- [Sign in / Sign up](${site}/login): create a free JobSpirit account
+- [Privacy policy](${site}/privacy): data handling, Manifest V3 security, and 30-day account deletion
+- [Terms of service](${site}/terms): usage rules and compliance
+- [Chrome Web Store](${CHROME_WEB_STORE_URL}): install JobSpirit extension
+- [Full reference](${site}/llms-full.txt): every feature and FAQ in detail
 `;
 }
 

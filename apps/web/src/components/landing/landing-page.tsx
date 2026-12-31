@@ -23,10 +23,9 @@ const TOTAL_FEATURES = FEATURE_GROUPS.reduce((n, g) => n + g.items.length, 0);
 
 const NAV = [
   { href: '#how', label: 'How it works' },
-  { href: '#features', label: 'Features' },
-  { href: '#proof', label: 'Proof' },
-  { href: '#pricing', label: 'Pricing' },
-  { href: '#feedback', label: 'Feedback' },
+  { href: '/features', label: 'Features' },
+  { href: '/ats-checker', label: 'ATS Checker' },
+  { href: '/pricing', label: 'Pricing' },
   { href: '#faq', label: 'FAQ' },
 ];
 
@@ -41,11 +40,17 @@ function Header() {
           JobSpirit
         </Link>
         <nav className="lp-nav" aria-label="Sections">
-          {NAV.map((n) => (
-            <a key={n.href} href={n.href}>
-              {n.label}
-            </a>
-          ))}
+          {NAV.map((n) =>
+            n.href.startsWith('/') ? (
+              <Link key={n.href} href={n.href}>
+                {n.label}
+              </Link>
+            ) : (
+              <a key={n.href} href={n.href}>
+                {n.label}
+              </a>
+            ),
+          )}
         </nav>
         <div className="lp-actions">
           <button type="button" className="lp-icon-btn" onClick={toggleTheme} aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}>
@@ -65,11 +70,17 @@ function Header() {
       {open && (
         <div className="lp-mobile-menu" id="lp-mobile-menu">
           <nav aria-label="Sections">
-            {NAV.map((n) => (
-              <a key={n.href} href={n.href} onClick={() => setOpen(false)}>
-                {n.label}
-              </a>
-            ))}
+            {NAV.map((n) =>
+              n.href.startsWith('/') ? (
+                <Link key={n.href} href={n.href} onClick={() => setOpen(false)}>
+                  {n.label}
+                </Link>
+              ) : (
+                <a key={n.href} href={n.href} onClick={() => setOpen(false)}>
+                  {n.label}
+                </a>
+              ),
+            )}
             <Link href="/login" className="lp-btn lp-btn-ghost lp-btn-block">
               Sign in
             </Link>

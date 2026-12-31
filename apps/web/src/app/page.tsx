@@ -3,6 +3,7 @@ import { JsonLd } from '@/components/json-ld';
 import {
   buildFaqJsonLd,
   buildOrganizationJsonLd,
+  buildSiteNavigationJsonLd,
   buildSoftwareApplicationJsonLd,
   buildWebSiteJsonLd,
   getSiteUrl,
@@ -24,6 +25,7 @@ export default function HomePage() {
       <JsonLd data={buildOrganizationJsonLd(siteUrl)} />
       <JsonLd data={buildWebSiteJsonLd(siteUrl)} />
       <JsonLd data={buildSoftwareApplicationJsonLd(siteUrl)} />
+      <JsonLd data={buildSiteNavigationJsonLd(siteUrl)} />
       <JsonLd data={buildFaqJsonLd()} />
       <HomeClient />
     </>

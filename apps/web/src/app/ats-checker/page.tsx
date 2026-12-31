@@ -1,6 +1,7 @@
 import Link from 'next/link';
+import { JsonLd } from '@/components/json-ld';
 import { PublicAtsChecker } from '@/components/public-ats-checker';
-import { pageMetadata } from '@/lib/seo';
+import { buildBreadcrumbJsonLd, getSiteUrl, pageMetadata } from '@/lib/seo';
 
 export const metadata = pageMetadata({
   title: 'Free ATS Resume Checker — Instant Score & Keyword Fixes',
@@ -10,8 +11,29 @@ export const metadata = pageMetadata({
 });
 
 export default function AtsCheckerPage() {
+  const siteUrl = getSiteUrl();
   return (
     <main className="mx-auto max-w-5xl space-y-6 px-4 py-10 sm:px-6">
+      <JsonLd
+        data={buildBreadcrumbJsonLd(siteUrl, [
+          ['Home', '/'],
+          ['Free ATS Resume Checker', '/ats-checker'],
+        ])}
+      />
+      <JsonLd
+        data={{
+          '@context': 'https://schema.org',
+          '@type': 'WebApplication',
+          name: 'JobSpirit Free ATS Resume Checker',
+          url: `${siteUrl}/ats-checker`,
+          applicationCategory: 'BusinessApplication',
+          operatingSystem: 'Web',
+          isAccessibleForFree: true,
+          publisher: { '@id': `${siteUrl}/#organization` },
+          description:
+            'Check resume parseability, single-column safety, headings, action verbs, metrics, and job keyword match with instant prioritized fixes. No signup required.',
+        }}
+      />
       <div className="space-y-2">
         <Link href="/" className="text-xs font-medium text-muted-foreground hover:underline">
           ← Back to JobSpirit

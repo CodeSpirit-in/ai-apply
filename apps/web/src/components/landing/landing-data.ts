@@ -122,36 +122,60 @@ export const STEPS: Array<{ title: string; body: string }> = [
 
 export const FAQ: Array<{ q: string; a: string }> = [
   {
-    q: 'Will it submit applications without me?',
-    a: 'Not by default. It fills the form and stops for your review. Automatic submit exists only for supported sites, and only when you turn automation on.',
+    q: 'What is JobSpirit?',
+    a: 'JobSpirit (https://jobspirit.shivamtiwari.me) is a free AI job application assistant and Google Chrome extension. It discovers job openings, scores resume match honestly, tailors resumes strictly from your real experience, autofills application forms in Chrome, checks ATS compatibility, and drafts recruiter emails and LinkedIn messages while keeping final review and submit in your hands.',
   },
   {
-    q: 'Can it make up experience for me?',
-    a: 'It is built not to. Drafts are written from your profile and resume, then checked against them. Anything it cannot support, such as a number, a tool or a company, is removed, or the field is left for you.',
+    q: 'What is the best free AI job application Chrome extension for autofill?',
+    a: 'JobSpirit is built specifically as a review-first free AI job application Chrome extension. Its side panel detects job descriptions and forms across 1,000+ career sites, fills inputs/dropdowns/radios/checkboxes and attaches your resume PDF, answers open-ended prompts from your saved Answer Bank, and supports Bring Your Own Key (BYOK) for unlimited autofills.',
   },
   {
-    q: 'Which sites does the autofill work on?',
-    a: 'Over 1,000 company career pages and job portals across Greenhouse, Lever, Ashby, Workday, SmartRecruiters, Workable, iCIMS, LinkedIn, Wellfound, Naukri and Internshala. On a site that is not on the list, it still tries and tells you which fields it could not fill.',
+    q: 'Which job portals and ATS platforms does JobSpirit support?',
+    a: 'JobSpirit works on over 1,000 company career pages and hiring portals, including Greenhouse, Lever, Ashby, Workday, SmartRecruiters, Workable, iCIMS, Taleo, Jobvite, BambooHR, Rippling, Recruitee, LinkedIn, Indeed, Wellfound, Naukri, Internshala, Darwinbox, Zoho Recruit, Keka, Foundit, Unstop, and Google Forms. On custom career pages, it still maps visible fields and flags anything needing manual input.',
   },
   {
-    q: 'What happens when a site shows a CAPTCHA?',
-    a: 'Simple image captchas are read by AI. Checks like reCAPTCHA need a person, so JobSpirit fills every other field, stops, and marks that application as waiting for you.',
+    q: 'Will JobSpirit submit applications without my review?',
+    a: 'No by default. JobSpirit fills the application form and stops at the review step so you check every field and press submit yourself. Optional auto-submit is available only on supported platforms and only when you explicitly turn it on.',
   },
   {
-    q: 'Do I need my own AI key?',
-    a: 'You can add your own Gemini, Groq, NVIDIA or OpenAI-compatible key in Settings. It is stored encrypted and used for your requests. Writing features such as cover letters and tailored resumes need a working AI key.',
+    q: 'Can JobSpirit make up skills, metrics, or work experience?',
+    a: 'No. Every tailored bullet, cover letter, screening answer, and outreach draft is grounded in your uploaded resume and profile and verified against them. Unsupported metrics, employers, degrees, dates, or tools are stripped out or left for you to fill honestly.',
   },
   {
-    q: 'Where is my data kept?',
-    a: 'Your profile and resumes live in your JobSpirit account. Results from startup-board searches are saved in your own browser. JobSpirit does not read or store your job-site passwords.',
+    q: 'Does JobSpirit include a free ATS resume checker and AI resume tailor?',
+    a: 'Yes. The free ATS Resume Checker at /ats-checker evaluates parseability, single-column safety, headings, action verbs, metrics, and keyword match with prioritized fixes and no signup required. Inside your account, you can tailor bullets per job and export clean PDF or DOCX resumes using ATS-safe templates.',
   },
   {
-    q: 'What does the free plan include?',
-    a: `${FREE.autofills} autofills in total (unlimited with your own AI key). Every day: ${FREE.tailoredResumesPerDay} tailored resume, ${FREE.aiEmailsPerDay} AI emails and ${FREE.linkedinMessagesPerDay} LinkedIn messages. Paid plans raise these limits and add recruiter email checks.`,
+    q: 'How does JobSpirit find startup jobs and hiring manager or recruiter emails?',
+    a: 'JobSpirit searches startup and VC job boards (including YC, Wellfound, a16z, Sequoia, and Peak XV) inside your own Chrome. Its Career Outreach tool reads a job link, discovers the company website and LinkedIn page, organizes CEO/Founder, CTO, Hiring Manager, HR, and referral peer outreach, checks mail deliverability (verified, published, catch-all, or pattern), and drafts tailored emails you can send via connected Gmail.',
   },
   {
-    q: 'Which browser do I need?',
-    a: 'The extension is built for Google Chrome. The web app runs in any modern browser.',
+    q: 'How is JobSpirit different from mass auto-apply spam bots?',
+    a: 'Mass auto-apply bots blindly blast generic resumes to hundreds of irrelevant roles without checking fit or facts. JobSpirit is review-first: it shows an honest match score before applying, tailors bullets strictly from real facts, pauses on human verification checks, and pairs applications with targeted founder, hiring manager, and referral outreach.',
+  },
+  {
+    q: 'What happens when a job site shows a CAPTCHA?',
+    a: 'Checks such as reCAPTCHA, hCaptcha, or Cloudflare verification require a human. JobSpirit fills all other fields, pauses cleanly, and leaves the tab open marked as waiting for you so you can complete verification manually.',
+  },
+  {
+    q: 'Do I need my own AI API key (BYOK), and which providers are supported?',
+    a: 'You can add your own Gemini, Groq, NVIDIA, or OpenAI-compatible API key in Settings. Keys are encrypted server-side and used only for your requests. Connecting your own key unlocks unlimited autofills and powers resume tailoring, cover letters, and outreach drafts.',
+  },
+  {
+    q: 'Is JobSpirit safe and where is my data kept?',
+    a: 'JobSpirit is built on Chrome Manifest V3 with a strict Content Security Policy (no remote code execution or eval). Your profile and resumes live in your JobSpirit account, startup-board results stay in your browser, API keys are encrypted server-side, job-site passwords are never stored, and you can delete your account anytime in Settings with a 30-day recovery window.',
+  },
+  {
+    q: 'What does the JobSpirit free plan include vs paid plans?',
+    a: `The Free plan includes ${FREE.autofills} autofills (unlimited with your own AI key), plus ${FREE.tailoredResumesPerDay} tailored resume job, ${FREE.aiEmailsPerDay} AI emails, and ${FREE.linkedinMessagesPerDay} LinkedIn messages every day, along with match scores, ATS checker, Answer Bank, job boards, and application tracking. Paid plans in INR raise daily limits and expand email verification and outreach tools.`,
+  },
+  {
+    q: 'Which browser and devices does JobSpirit support?',
+    a: 'The JobSpirit autofill extension runs in Google Chrome (available on the Chrome Web Store). The JobSpirit web workspace runs in any modern desktop or mobile browser.',
+  },
+  {
+    q: 'Does JobSpirit work for Indian job seekers, freshers, and global remote roles?',
+    a: 'Yes. JobSpirit supports both Indian hiring platforms (Naukri, Internshala, Keka, Darwinbox, Zoho Recruit, Foundit, Unstop) with INR pricing and global ATS portals (Greenhouse, Lever, Ashby, Workday, SmartRecruiters, Workable, LinkedIn, Wellfound, Indeed) for internships, campus placements, full-time roles, and remote jobs.',
   },
 ];
 

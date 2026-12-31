@@ -13,6 +13,7 @@ export function SiteHeader() {
         </Link>
         <nav className="lp-nav" aria-label="Main">
           <Link href="/features">Features</Link>
+          <Link href="/ats-checker">ATS Checker</Link>
           <Link href="/pricing">Pricing</Link>
         </nav>
         <div className="lp-actions">
