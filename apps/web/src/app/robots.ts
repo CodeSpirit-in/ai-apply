@@ -7,6 +7,7 @@ const ALLOW_PUBLIC = [
   '/ats-checker',
   '/compare',
   '/faq',
+  '/about',
   '/pricing',
   '/login',
   '/privacy',
@@ -62,7 +63,13 @@ export default function robots(): MetadataRoute.Robots {
     'Claude-SearchBot',
     'PerplexityBot',
     'Perplexity-User',
+    'Applebot',
     'Applebot-Extended',
+    'DuckAssistBot',
+    'meta-externalagent',
+    'MistralAI-User',
+    'YouBot',
+    'Amazonbot',
   ];
 
   return {

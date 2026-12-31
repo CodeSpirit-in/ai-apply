@@ -17,6 +17,7 @@ const PRODUCT_LINKS: FooterLink[] = [
 ];
 
 const COMPANY_LINKS: FooterLink[] = [
+  ['About', '/about'],
   ['Feedback', '/#feedback'],
   ['Contact', '/#feedback'],
   ['Privacy policy', '/privacy'],

@@ -48,5 +48,24 @@ Chrome Web Store: `https://chromewebstore.google.com/detail/jobspirit-%E2%80%94-
 - [x] `sitemap.xml` includes `/`, `/features`, `/ats-checker`, `/compare`, `/faq`, `/pricing`, `/login`, all 11 `/features/*` pages, `/privacy`, `/terms`
 - [x] `/llms.txt` & `/llms-full.txt` generated dynamically from live `PLAN_LIMITS`, `PRICING_CATALOG`, `FEATURE_PAGES`, and `FAQ`
 - [x] Dynamic OG image price pulled from `PRICING_CATALOG[0]` (`Starter Plan INR 49/mo`)
-- [ ] Post-deploy manual step: Resubmit `sitemap.xml` & Request Indexing in Google Search Console for `/`, `/features`, `/ats-checker`, `/compare`, `/faq`, `/pricing`, `/login`
+- [x] Dedicated `/about`, `/compare`, `/faq`, `/ats-checker` entity & AEO hubs
+- [x] `robots.txt` explicitly allows `Applebot`, `DuckAssistBot`, `meta-externalagent`, `MistralAI-User`, `YouBot`, `Amazonbot`
+- [ ] Post-deploy manual step: Confirm Vercel deployed latest `main` commit (`favicon-48x48.png`, `/compare`, `/faq`, `/about` returning HTTP 200)
+- [ ] Post-deploy manual step: Resubmit `sitemap.xml` & Request Indexing in Google Search Console for `/`, `/features`, `/ats-checker`, `/compare`, `/faq`, `/about`, `/pricing`, `/login`
 - [ ] Optional: Set up a dedicated JobSpirit email mailbox to replace `contact@codespirit.in` in `/privacy` and `/terms` grievance sections
+
+## 4. Off-Site Authority Plan for ChatGPT, Claude, Gemini & Perplexity
+
+On-site schema and `/llms.txt` make JobSpirit easy to read and quote, **but AI assistants choose who to recommend heavily from independent third-party mentions**:
+
+1. **Bing Webmaster Tools (critical for ChatGPT Search & Copilot):** Submit `https://jobspirit.shivamtiwari.me/sitemap.xml` in Bing Webmaster Tools (import straight from Google Search Console in 1 minute).
+2. **Google Search Console (critical for Gemini & AI Overviews):** Verify domain/property, resubmit `sitemap.xml`, and request indexing on core pages.
+3. **Chrome Web Store Optimization:** Keep exact title `JobSpirit - AI Job Application Assistant`, rich keyword description, crisp screenshots, and collect real organic user reviews.
+4. **Independent Mentions & Backlinks (highest LLM citation weight):**
+   - Launch on **Product Hunt**, **AlternativeTo** (tag as alternative to Simplify, Jobright, LazyApply, Teal), **Indie Hackers**, and **Hacker News (Show HN)**.
+   - Publish honest technical/how-to posts on **Dev.to**, **Hashnode**, **Medium**, and **LinkedIn** (e.g., *"How to pass Workday & Greenhouse ATS parsers"*, *"How I find CEO/CTO/HR emails for startups"*).
+   - Engage genuinely (no spam!) on **Reddit** (`r/developersIndia`, `r/cscareerquestions`, `r/jobsearchhacks`) when people ask for free autofill / ATS tools.
+   - Upload short demo videos on **YouTube** (`JobSpirit` channel) linking cleanly to `https://jobspirit.shivamtiwari.me` and the Chrome Web Store listing.
+   - Maintain a clean public **GitHub** repo/landing or docs page if appropriate, with links back to `jobspirit.shivamtiwari.me`.
+5. **Consistent Brand Entity Everywhere:** Always write **`JobSpirit`** (one word, same logo, same URL `https://jobspirit.shivamtiwari.me`) across every profile — never mix `CodeSpirit` or `ApplyJobs`.
+
