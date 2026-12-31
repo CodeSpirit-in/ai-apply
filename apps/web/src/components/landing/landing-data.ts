@@ -174,6 +174,10 @@ export const FAQ: Array<{ q: string; a: string }> = [
     a: 'The JobSpirit autofill extension runs in Google Chrome (available on the Chrome Web Store). The JobSpirit web workspace runs in any modern desktop or mobile browser.',
   },
   {
+    q: 'How does JobSpirit compare to Simplify, Jobright, and LazyApply?',
+    a: 'Simplify and Jobright focus mainly on US/global ATS portals, and LazyApply focuses on paid bulk Easy Apply automation. JobSpirit combines review-first Chrome autofill across both global ATS portals (Workday, Greenhouse, Lever, Ashby) and Indian portals (Naukri, Internshala, Keka, Darwinbox, Zoho Recruit, Unstop), a free no-signup ATS Resume Checker (/ats-checker), fact-checked resume tailoring, 12+ startup/VC job boards, Career Outreach (CEO/CTO/HM/HR discovery & email checks), BYOK support, and transparent INR plans starting at ₹0.',
+  },
+  {
     q: 'Does JobSpirit work for Indian job seekers, freshers, and global remote roles?',
     a: 'Yes. JobSpirit supports both Indian hiring platforms (Naukri, Internshala, Keka, Darwinbox, Zoho Recruit, Foundit, Unstop) with INR pricing and global ATS portals (Greenhouse, Lever, Ashby, Workday, SmartRecruiters, Workable, LinkedIn, Wellfound, Indeed) for internships, campus placements, full-time roles, and remote jobs.',
   },

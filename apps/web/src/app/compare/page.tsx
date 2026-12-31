@@ -11,7 +11,7 @@ import '../features/features.css';
 export const metadata = pageMetadata({
   title: 'JobSpirit vs Auto-Apply Bots vs Manual Applying',
   description:
-    'Honest side-by-side comparison of JobSpirit, mass auto-apply bots, and manual job applications across resume honesty, India and global ATS coverage, outreach, pricing, and safety.',
+    'Compare JobSpirit vs mass auto-apply bots vs manual applying: honest resume tailoring, global & Indian ATS coverage, outreach, pricing & safety.',
   path: '/compare',
 });
 

@@ -9,9 +9,9 @@ import '@/components/landing/landing-motion.css';
 import '../features/features.css';
 
 export const metadata = pageMetadata({
-  title: 'Free ATS Resume Checker — Instant Score & Keyword Fixes',
+  title: 'Free ATS Resume Checker & Keyword Matcher',
   description:
-    'Check if your resume passes ATS parsers like Workday, Greenhouse, Lever, and Taleo. Paste your resume and job description for an instant free score, checks, and prioritized fixes.',
+    'Check if your resume parses cleanly in Workday, Greenhouse, Lever & Taleo. Instant free ATS score, keyword match & ranked fixes with no signup required.',
   path: '/ats-checker',
 });
 

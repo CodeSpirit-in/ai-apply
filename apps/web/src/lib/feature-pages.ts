@@ -52,8 +52,8 @@ export const LIMIT_LABEL: Record<LimitKey, string> = {
 export const FEATURE_PAGES: FeaturePage[] = [
   {
     slug: 'free-auto-apply-jobs',
-    title: 'Free Auto Apply for Jobs in Chrome',
-    description: 'Auto apply to jobs for free with a Chrome extension that queues openings, fills each form and attaches your resume. You review before it is sent.',
+    title: 'Free Auto Apply Chrome Extension for Jobs',
+    description: 'Free AI job application Chrome extension to auto apply on Workday, Greenhouse, Lever, LinkedIn, Naukri & Internshala. Fills forms, you review & submit.',
     h1: 'Free auto apply for jobs, in your own Chrome',
     answer:
       'JobSpirit is a Chrome extension and web app that auto applies to jobs by queueing openings, opening each one in your own browser, filling the form from your profile and attaching your resume. You review and submit. It is free to start and works on 1,000+ company career pages and job portals.',
@@ -103,8 +103,8 @@ export const FEATURE_PAGES: FeaturePage[] = [
   },
   {
     slug: 'linkedin-auto-apply',
-    title: 'LinkedIn Auto Apply: Fill Easy Apply Free',
-    description: 'Fill LinkedIn Easy Apply forms for free. JobSpirit answers each step from your profile, attaches your resume and leaves the final submit to you.',
+    title: 'LinkedIn Easy Apply Autofill Extension (Free)',
+    description: 'Free LinkedIn Easy Apply autofill Chrome extension. Answers screening questions, attaches your resume PDF and stops for your review before submitting.',
     h1: 'LinkedIn auto apply that leaves submit to you',
     answer:
       'JobSpirit fills LinkedIn Easy Apply forms from your saved profile, step by step, inside your own Chrome. It answers the screening questions, attaches your resume and stops at the end so you can review and submit. It does not submit LinkedIn applications for you.',
@@ -150,8 +150,8 @@ export const FEATURE_PAGES: FeaturePage[] = [
   },
   {
     slug: 'naukri-internshala-autofill',
-    title: 'Naukri & Internshala Autofill for Freshers',
-    description: 'Fill Naukri, Internshala, Foundit and Unstop applications faster. Free Chrome autofill for freshers and interns in India, with your review.',
+    title: 'Naukri & Internshala Auto Apply Extension India',
+    description: 'Free Chrome autofill for Naukri, Internshala, Keka, Darwinbox, Zoho Recruit, Foundit & Unstop. Saves CTC, notice period & fresher answers once.',
     h1: 'Autofill for Naukri, Internshala and Indian job portals',
     answer:
       'JobSpirit fills application forms on Indian job portals such as Naukri, Internshala, Foundit and Unstop, and on company pages run by Darwinbox, Keka and Zoho Recruit. It uses your saved profile, answers notice period, CTC and availability questions the way you set them, and waits for you to submit.',
@@ -192,8 +192,8 @@ export const FEATURE_PAGES: FeaturePage[] = [
   },
   {
     slug: 'job-application-autofill',
-    title: 'Job Application Autofill Chrome Extension',
-    description: 'A free Chrome extension that autofills job applications on Workday, Greenhouse, Lever, Ashby, iCIMS and 1,000+ company career pages.',
+    title: 'Job Application Autofill Extension for Workday',
+    description: 'Free job application autofill Chrome extension for Workday, Greenhouse, Lever, Ashby, iCIMS, Taleo & 1,000+ career portals. Attaches your resume PDF.',
     h1: 'Job application autofill for Workday, Greenhouse and more',
     answer:
       'JobSpirit is a Chrome extension that autofills job applications. It reads the labels on the form, matches them to your saved profile, uploads your resume and fills multi-step applications on Workday, Greenhouse, Lever, Ashby, iCIMS, SmartRecruiters and 1,000+ company career pages.',
@@ -316,8 +316,8 @@ export const FEATURE_PAGES: FeaturePage[] = [
   },
   {
     slug: 'ats-score-checker',
-    title: 'ATS Score Checker With the Working Shown',
-    description: 'Compare your resume with a job description and see an ATS score estimate for keywords, title, sections and format, with the gaps to fix.',
+    title: 'ATS Score Checker & Resume Keyword Matcher',
+    description: 'Check your ATS resume score for Workday, Greenhouse, Lever & Taleo. Free keyword matcher with formatting, headings & missing skill gaps shown.',
     h1: 'An ATS score checker that shows its working',
     answer:
       'JobSpirit estimates how well a resume fits a job description and shows how the score was reached: keywords, job title, sections and format. It lists matched and missing keywords, so you know what to fix. The score is an estimate, because employers’ systems do not share one public formula.',
@@ -350,7 +350,7 @@ export const FEATURE_PAGES: FeaturePage[] = [
       ],
     },
     faq: [
-      { q: 'Is the ATS score checker free?', a: 'Yes, the score is included in the Free plan. You need an account because the score is based on your saved resume.' },
+      { q: 'Is the ATS score checker free without signup?', a: 'Yes. Try the free no-signup ATS Resume Checker at /ats-checker by pasting your resume text and job description. Creating a free account unlocks PDF/DOCX uploads, saved resume versions, and bullet rewrites.' },
       { q: 'Is it the same score an employer sees?', a: 'No. It is an estimate made by JobSpirit. Employers’ systems work differently from each other and do not publish their formulas.' },
       { q: 'What is the difference between ATS score and match score?', a: 'The ATS score is about your resume document. The match score is about the job: skills, role, experience, location, freshness, employment type and pay.' },
     ],
@@ -492,8 +492,8 @@ export const FEATURE_PAGES: FeaturePage[] = [
   },
   {
     slug: 'recruiter-email-finder',
-    title: 'Recruiter Email Finder and Checker',
-    description: `Find public work emails by company domain and check that an address can receive mail before you write. Included in plans from ₹${starterPrice} a month.`,
+    title: 'Recruiter & Founder Email Finder + Verifier',
+    description: `Find CEO, CTO, hiring manager & recruiter work emails by domain and verify deliverability before sending. Starts at ₹${starterPrice}/mo on Starter.`,
     h1: 'Find a recruiter’s email, and check it works',
     answer: `JobSpirit looks up work emails for a company’s domain and checks whether an address can receive mail. The result says whether an email will be delivered, may be delivered or will bounce, and shows the evidence. This feature is in the paid plans, from ₹${starterPrice} a month.`,
     free: 'Email checks are not in the Free plan. Free users can still write AI emails and send them from Gmail to addresses they already have.',

@@ -11,7 +11,7 @@ import '../features/features.css';
 export const metadata = pageMetadata({
   title: 'FAQ: Chrome Autofill, ATS Checker, Pricing & Privacy',
   description:
-    'Direct answers to common questions about JobSpirit: supported ATS portals, free plan limits, BYOK AI keys, resume honesty, Career Outreach, CAPTCHA handling, and Manifest V3 security.',
+    'Direct answers about JobSpirit: supported ATS portals, free plan limits, BYOK AI keys, resume honesty, Career Outreach, CAPTCHAs & Manifest V3 security.',
   path: '/faq',
 });
 

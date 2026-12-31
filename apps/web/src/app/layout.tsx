@@ -14,7 +14,7 @@ export const metadata: Metadata = {
     template: '%s | JobSpirit',
   },
   description:
-    'Auto apply to jobs for free in Chrome. JobSpirit finds openings, tailors your resume, fills applications and writes to recruiters. You review and submit.',
+    'Free AI job application autofill Chrome extension for LinkedIn, Naukri, Workday, Greenhouse & Lever. Tailor ATS resumes, check scores & email recruiters.',
   applicationName: 'JobSpirit',
   authors: [{ name: 'JobSpirit', url: siteUrl }],
   creator: 'JobSpirit',

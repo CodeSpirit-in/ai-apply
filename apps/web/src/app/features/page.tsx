@@ -10,8 +10,8 @@ import '@/components/landing/landing-motion.css';
 import './features.css';
 
 export const metadata = pageMetadata({
-  title: 'Features: Auto Apply, Resume and Outreach',
-  description: 'Everything JobSpirit does for a job search: free auto apply, LinkedIn and Naukri autofill, startup job boards, resume tailoring, cold emails and more.',
+  title: 'Features: AI Job Autofill, ATS Resume & Outreach',
+  description: 'Free AI job application autofill for Workday, Greenhouse, Lever, LinkedIn & Naukri, startup VC job boards, ATS resume tailoring & recruiter outreach.',
   path: '/features',
 });
 
